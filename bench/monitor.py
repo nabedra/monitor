@@ -353,6 +353,8 @@ class Harness:
                     time.sleep(max(0,started+self.args.duration-time.monotonic()))
                     attempts.extend(f.result() for f in futures)
                 elapsed = time.monotonic()-started
+                attempts.sort(key=lambda result: result["scheduled_s"])
+                write(self.out / f"fleet-{hosts}-{preload}-samples.json",attempts)
                 good = [r for r in attempts if r["ok"]]
                 counts = {group:int(self.api.query(table_id,count=True)) for group,table_id in tables.items()}
                 for group,count in counts.items():
@@ -367,7 +369,6 @@ class Harness:
                     self.api.send(replay_body)
                     replay = int(self.api.query(table_id,count=True)) == counts[r["group"]]
                     require(replay,"replay duplicated a row")
-                write(self.out / f"fleet-{hosts}-{preload}-samples.json",attempts)
                 results.append(dict(hosts=hosts,preload_rows_per_table=preload,stored_rows=sum(counts.values()),
                     stored_counts=counts,workload_rows_per_host_flush=groups,offered_writes=len(attempts),
                     successful_writes=len(good),error_count=len(attempts)-len(good),

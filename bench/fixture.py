@@ -116,6 +116,16 @@ def main():
         else:
             raise RuntimeError("RustFS accepted false If-Match")
         s3.put_object(Bucket=bucket,Key="conditional-preflight",Body=b"replacement",IfMatch=initial["ETag"])
+
+        def capture_inventory():
+            pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket)
+            objects = [obj for page in pages for obj in page.get("Contents", [])]
+            write(out / "object-store-summary.json", dict(
+                objects=len(objects), bytes=sum(obj["Size"] for obj in objects),
+                catalog_objects=[{"key": obj["Key"], "bytes": obj["Size"]}
+                                 for obj in objects if "catalog" in obj["Key"]]))
+
+        stack.callback(capture_inventory)
         env = dict(PATH=os.environ["PATH"],AWS_CONFIG_FILE=os.devnull,AWS_SHARED_CREDENTIALS_FILE=os.devnull,
             AWS_EC2_METADATA_DISABLED="true",AWS_REGION="us-east-1",AWS_ACCESS_KEY_ID=access,
             AWS_SECRET_ACCESS_KEY=secret,AWS_ENDPOINT_URL_S3=endpoint,NABEDRA_S3_FORCE_PATH_STYLE="true",
@@ -171,9 +181,6 @@ def main():
             report["server_restart_replay_exactly_once"] = True
             report["server_restart_mode"] = "cold-start fence after complete shutdown, same S3 namespace"
             write(target_out / "report.json",report)
-        objects = s3.list_objects_v2(Bucket=bucket).get("Contents",[])
-        write(out / "object-store-summary.json",dict(objects=len(objects),bytes=sum(o["Size"] for o in objects),
-              catalog_objects=[{"key":o["Key"],"bytes":o["Size"]} for o in objects if "catalog" in o["Key"]]))
     # Keep keys and credentials out of uploaded evidence.
     key.unlink(missing_ok=True)
     ca_key.unlink(missing_ok=True)
