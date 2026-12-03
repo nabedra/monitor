@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use nabedra_monitor::collect::{Collector, fields};
+use nabedra_monitor::config::Config;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -291,6 +292,43 @@ fn process_ranking_handles_parentheses_permissions_and_recycled_pid() {
     let reused = selected.sample(next + Duration::from_secs(2)).unwrap();
     assert_eq!(reused[0]["__entity"], "100:3000");
     metric(&reused[0], "cpu_pct", 0.0);
+}
+
+#[test]
+fn configured_process_matches_only_use_a_ranking_limit_when_requested() {
+    let fixture = Fixture::new();
+    for pid in 1..=15 {
+        let name = if pid <= 13 { "worker" } else { "database" };
+        fixture.write(
+            &format!("proc/{pid}/stat"),
+            format!("{pid} ({name}) S 1 1 1 0 0 0 0 0 0 0 10 0 0 0 20 0 2 0 1000 999 {pid}\n"),
+        );
+    }
+    for (options, count) in [
+        (json!({"match":"worker"}), 13),
+        (json!({"match":["worker"],"top":3}), 3),
+        (json!({}), 10),
+    ] {
+        let config: Config = serde_json::from_value(json!({
+            "target":{"url":"http://127.0.0.1:9","token":"fixture"},
+            "collectors":{"process":options}
+        }))
+        .unwrap();
+        let settings = config.settings(Path::new("config.json")).unwrap();
+        let process = settings
+            .collectors
+            .iter()
+            .find(|source| source.name == "process")
+            .unwrap();
+        let rows = Collector::new("process", &process.options, &fixture.0)
+            .unwrap()
+            .sample(Instant::now())
+            .unwrap();
+        assert_eq!(rows.len(), count);
+        if process.options.contains_key("match") {
+            assert!(rows.iter().all(|row| row["name"] == "worker"));
+        }
+    }
 }
 
 #[test]

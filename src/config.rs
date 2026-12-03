@@ -330,9 +330,6 @@ impl Config {
             if *name == "cpu" && self.preset == Preset::Full {
                 options.entry("per_core").or_insert(Value::Bool(true));
             }
-            if enabled && *name == "process" {
-                options.entry("top").or_insert(Value::from(10));
-            }
             collectors.push(CollectorConfig {
                 name: (*name).into(),
                 enabled,
@@ -549,10 +546,20 @@ pub fn atomic_write_owned(
     result
 }
 
-pub fn write(path: &Path, config: &Config, mode: u32) -> Result<()> {
+pub fn encode(config: &Config) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(config)?;
     bytes.push(b'\n');
-    atomic_write(path, &bytes, mode)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        bytes = serde_json::to_vec(config)?;
+    }
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err("serialized config exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+pub fn write(path: &Path, config: &Config, mode: u32) -> Result<()> {
+    atomic_write(path, &encode(config)?, mode)?;
     Ok(())
 }
 

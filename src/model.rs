@@ -9,6 +9,8 @@ use std::time::Duration;
 
 pub type Row = Map<String, Value>;
 
+const CLOUD_LABELS: &[&str] = &["instance_id", "cloud_region", "cloud_zone", "instance_type"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColumnType {
@@ -223,6 +225,14 @@ pub fn build(settings: &Settings, labels: &BTreeMap<String, String>) -> Result<V
                 )?);
             }
             let mut seen = BTreeSet::new();
+            if settings.raw.cloud_labels {
+                seen.extend(
+                    CLOUD_LABELS
+                        .iter()
+                        .copied()
+                        .filter(|name| !labels.contains_key(*name)),
+                );
+            }
             for column in &columns {
                 if !valid_name(&column.name)
                     || column.name == "__entity"
@@ -235,7 +245,7 @@ pub fn build(settings: &Settings, labels: &BTreeMap<String, String>) -> Result<V
                     .into());
                 }
             }
-            if columns.len() > 128 {
+            if seen.len() > 128 {
                 return Err(format!("table {logical} has more than 128 columns").into());
             }
             let interval = collectors
@@ -427,14 +437,14 @@ impl TablePlan {
             Shard::Day => (date, date.succ_opt(), "%Y%m%d"),
             Shard::Week => {
                 let start = date.week(Weekday::Mon).first_day();
-                (start, start.checked_add_days(Days::new(7)), "%G%V")
+                (start, start.checked_add_days(Days::new(7)), "w%G%V")
             }
             Shard::Month => {
                 let start = date.with_day(1).ok_or("invalid shard month")?;
                 (
                     start,
                     start.checked_add_months(chrono::Months::new(1)),
-                    "%Y%m",
+                    "m%Y%m",
                 )
             }
         };

@@ -156,6 +156,30 @@ fn store(compiled: Compiled) -> Result<bool> {
         .unwrap_or_else(Uuid::new_v4);
     let changed = !credentials.contains_key(&id);
     credentials.insert(id, target.token);
+    raw.target.url = target.url;
+    raw.target.database = target.database;
+    raw.target.token = None;
+    raw.target.token_file = Some(Path::new(MANAGED_TOKEN).into());
+    raw.target.credential_id = Some(id);
+    let ca = if let Some(path) = target.ca_file {
+        let bytes = fs::read(path)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("target CA file exceeds 1 MiB".into());
+        }
+        let hash = Sha256::digest(&bytes);
+        let fingerprint = hash
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let installed = Path::new(CONFIG_DIR).join(format!("ca-{fingerprint}.pem"));
+        Some((installed, bytes))
+    } else {
+        None
+    };
+    raw.target.ca_file = ca.as_ref().map(|(path, _)| path.clone());
+    let config_bytes = config::encode(&raw)?;
+
     if changed || !Path::new(MANAGED_TOKEN).exists() {
         let data = serde_json::to_vec(&credentials)?;
         if active() {
@@ -170,30 +194,11 @@ fn store(compiled: Compiled) -> Result<bool> {
         }
         config::atomic_write(Path::new(MANAGED_TOKEN), &data, 0o600)?;
     }
-    raw.target.url = target.url;
-    raw.target.database = target.database;
-    raw.target.token = None;
-    raw.target.token_file = Some(Path::new(MANAGED_TOKEN).into());
-    raw.target.credential_id = Some(id);
-    raw.target.ca_file = if let Some(path) = target.ca_file {
-        let bytes = fs::read(path)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err("target CA file exceeds 1 MiB".into());
-        }
-        let hash = Sha256::digest(&bytes);
-        let fingerprint = hash
-            .iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let installed = Path::new(CONFIG_DIR).join(format!("ca-{fingerprint}.pem"));
-        if !installed.exists() {
-            config::atomic_write(&installed, &bytes, 0o644)?;
-        }
-        Some(installed)
-    } else {
-        None
-    };
+    if let Some((path, bytes)) = ca
+        && !path.exists()
+    {
+        config::atomic_write(&path, &bytes, 0o644)?;
+    }
     let caps_changed = process != Path::new(PROCESS_DROP).exists();
     if caps_changed {
         if process {
@@ -203,7 +208,7 @@ fn store(compiled: Compiled) -> Result<bool> {
             remove(Path::new(PROCESS_DROP))?;
         }
     }
-    config::write(Path::new(MANAGED_CONFIG), &raw, 0o644)?;
+    config::atomic_write(Path::new(MANAGED_CONFIG), &config_bytes, 0o644)?;
     Ok(caps_changed)
 }
 
