@@ -34,15 +34,55 @@ pub(super) struct Prepared {
     pub suffix: String,
 }
 
+impl Prepared {
+    pub fn new(target: &str, table_id: Uuid) -> Self {
+        let request_id = Uuid::new_v4();
+        Self {
+            target: target.to_owned(),
+            table_id,
+            request_id,
+            prefix: format!(
+                r#"{{"request_id":"{request_id}","operation":"table.insert_many","payload":{{"table_id":"{table_id}","rows":"#
+            ),
+            suffix: "}}".to_owned(),
+        }
+    }
+
+    fn next_request(&self) -> Self {
+        Self::new(&self.target, self.table_id)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Settlement {
+    Sent,
+    Rejected,
+    RemovedShard,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub id: Uuid,
     pub table: Table,
-    pub rows: u64,
+    rows: u64,
     bytes: u64,
     checksum: String,
     cost: u64,
     pub prepared: Option<Prepared>,
+    #[serde(default)]
+    consumed: u64,
+    #[serde(default)]
+    chunk_rows: Option<u64>,
+}
+
+impl Entry {
+    pub fn remaining(&self) -> u64 {
+        self.rows - self.consumed
+    }
+
+    pub fn active_rows(&self) -> u64 {
+        self.remaining().min(self.chunk_rows.unwrap_or(self.rows))
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -88,6 +128,10 @@ impl Spool {
         for entry in &index.queue {
             if entry.bytes > super::MAX_ROWS_BYTES as u64
                 || !(1..=super::client::MAX_ROWS as u64).contains(&entry.rows)
+                || entry.consumed >= entry.rows
+                || entry
+                    .chunk_rows
+                    .is_some_and(|rows| !(1..=entry.rows).contains(&rows))
                 || entry.cost < entry.bytes
                 || !live.insert(entry.id)
                 || fs::metadata(rows_path(&dir, entry.id))?.len() != entry.bytes
@@ -123,7 +167,7 @@ impl Spool {
         Stats {
             rows_sent: self.index.sent,
             rows_dropped: self.index.dropped,
-            buffered_rows: self.index.queue.iter().map(|e| e.rows).sum(),
+            buffered_rows: self.index.queue.iter().map(Entry::remaining).sum(),
             buffered_bytes: self.index.queue.iter().map(|e| e.cost).sum(),
         }
     }
@@ -137,6 +181,10 @@ impl Spool {
         Ok(self.index.queue.front())
     }
 
+    pub fn requires_reopen(&self) -> bool {
+        self.poisoned
+    }
+
     pub fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
         let file = File::open(rows_path(&self.dir, entry.id))?;
         let mut bytes = Vec::with_capacity(entry.bytes as usize);
@@ -144,7 +192,17 @@ impl Spool {
         if bytes.len() as u64 != entry.bytes || digest(&bytes) != entry.checksum {
             return Err("monitor spool row data failed its integrity check".into());
         }
-        Ok(bytes)
+        if entry.active_rows() == entry.rows {
+            return Ok(bytes);
+        }
+        // RawValue preserves the exact bytes of each row for prepared retries.
+        let rows: Vec<&serde_json::value::RawValue> = serde_json::from_slice(&bytes)?;
+        if rows.len() as u64 != entry.rows {
+            return Err("monitor spool row data has an unexpected row count".into());
+        }
+        let start = entry.consumed as usize;
+        let end = start + entry.active_rows() as usize;
+        Ok(serde_json::to_vec(&rows[start..end])?)
     }
 
     pub fn row_bytes_limit(&self, table: &Table) -> Result<usize> {
@@ -190,17 +248,42 @@ impl Spool {
         self.commit(next)
     }
 
-    pub fn finish(&mut self, sent: bool) -> Result<()> {
+    pub fn finish(&mut self, settlement: Settlement) -> Result<()> {
         self.check()?;
         let mut next = self.index.clone();
-        let entry = next.queue.pop_front().ok_or("monitor spool is empty")?;
-        if sent {
-            next.sent = next.sent.saturating_add(entry.rows);
+        let entry = next.queue.front_mut().ok_or("monitor spool is empty")?;
+        let rows = if matches!(settlement, Settlement::RemovedShard) {
+            entry.remaining()
         } else {
-            next.dropped = next.dropped.saturating_add(entry.rows);
+            entry.active_rows()
+        };
+        match settlement {
+            Settlement::Sent => next.sent = next.sent.saturating_add(rows),
+            Settlement::Rejected | Settlement::RemovedShard => {
+                next.dropped = next.dropped.saturating_add(rows);
+            }
         }
+        if rows < entry.remaining() {
+            entry.consumed += rows;
+            entry.prepared = entry.prepared.as_ref().map(Prepared::next_request);
+            return self.commit(next);
+        }
+        let id = entry.id;
+        next.queue.pop_front();
         self.commit(next)?;
-        self.remove_rows([entry.id])
+        self.remove_rows([id])
+    }
+
+    pub fn split(&mut self) -> Result<()> {
+        self.check()?;
+        let mut next = self.index.clone();
+        let entry = next.queue.front_mut().ok_or("monitor spool is empty")?;
+        debug_assert!(entry.active_rows() > 1);
+        // Keep the original file and disk charge until the last chunk settles.
+        // A definitive rejection lets the smaller chunk get a fresh request ID.
+        entry.chunk_rows = Some(entry.active_rows().div_ceil(2));
+        entry.prepared = entry.prepared.as_ref().map(Prepared::next_request);
+        self.commit(next)
     }
 
     pub fn count_dropped(&mut self, rows: u64) -> Result<()> {
@@ -277,7 +360,7 @@ fn evict(index: &mut Index, max_disk: u64) -> Vec<Uuid> {
     while used > max_disk {
         let entry = index.queue.pop_front().expect("nonempty spool");
         used -= entry.cost;
-        index.dropped = index.dropped.saturating_add(entry.rows);
+        index.dropped = index.dropped.saturating_add(entry.remaining());
         removed.push(entry.id);
     }
     removed
@@ -292,6 +375,8 @@ fn new_entry(table: &Table, bytes: &[u8], rows: u64) -> Entry {
         checksum: digest(bytes),
         cost: 0,
         prepared: None,
+        consumed: 0,
+        chunk_rows: None,
     }
 }
 

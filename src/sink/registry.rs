@@ -52,12 +52,28 @@ pub(super) fn ensure_table(client: &Client, table: &Table) -> Result<Descriptor>
         return Ok(base);
     }
 
-    let name = format!("{}_{}", table.shard, table.schema_hash);
+    let name = alternate_name(table);
     let alternate = client.table(&name, &table.schema)?;
     if !matches(&alternate, &name, &table.schema) {
         return Err(format!("monitor shard {name} has a different schema").into());
     }
     Ok(alternate)
+}
+
+pub(super) fn generation_exists(client: &Client, table: &Table, id: Uuid) -> Result<bool> {
+    for name in [&table.shard, &alternate_name(table)] {
+        if client
+            .describe(name)?
+            .is_some_and(|descriptor| descriptor.id == id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn alternate_name(table: &Table) -> String {
+    format!("{}_{}", table.shard, table.schema_hash)
 }
 
 pub(super) fn register(client: &Client, table: &Table, physical: &Descriptor) -> Result<()> {

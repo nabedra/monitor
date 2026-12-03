@@ -128,6 +128,10 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn destination_id(&self) -> &str {
+        &self.identity
+    }
+
     pub fn new(target: &TargetConfig) -> Result<Self> {
         let url = Url::parse(&target.url)?;
         let local = match url.host() {

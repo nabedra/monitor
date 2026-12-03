@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 const QUEUE_LIMIT: usize = 8;
 const MEMORY_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 2 * MEMORY_BATCH_BYTES;
 const AGGREGATE_ENTITIES: usize = 128;
 
 pub struct Compiled {
@@ -244,8 +245,9 @@ pub fn run(config_path: &Path, directory: &Path) -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
         let state = shared.clone();
         let flush_signal = &flush;
+        let writer_stop = &stop;
         let writer = scope.spawn(move || {
-            sender_loop(
+            let result = sender_loop(
                 directory,
                 options,
                 &mut sink,
@@ -253,7 +255,9 @@ pub fn run(config_path: &Path, directory: &Path) -> Result<()> {
                 rx,
                 state,
                 flush_signal,
-            )
+            );
+            writer_stop.store(true, Ordering::Relaxed);
+            result
         });
         let result = sample_loop(
             &mut runtime,
@@ -268,7 +272,7 @@ pub fn run(config_path: &Path, directory: &Path) -> Result<()> {
         );
         drop(tx);
         let written = writer.join().map_err(|_| "sender thread panicked")?;
-        result.and(written)
+        written.and(result)
     })
 }
 
@@ -313,7 +317,7 @@ fn sample_loop(
             sampler.deliver(tx, state, false)?;
         }
         if now >= next_flush {
-            sampler.finish_aggregates(wall_ms())?;
+            sampler.finish_aggregates(wall_ms(), state, Some((tx, false)))?;
             sampler.deliver(tx, state, false)?;
             flush.store(true, Ordering::Relaxed);
             next_flush = now + sampler.compiled.settings.flush;
@@ -331,7 +335,7 @@ fn sample_loop(
                 .min(Duration::from_millis(100)),
         );
     }
-    sampler.finish_aggregates(wall_ms())?;
+    sampler.finish_aggregates(wall_ms(), state, Some((tx, true)))?;
     sampler.deliver(tx, state, true)?;
     send(tx, Message::Stop)
 }
@@ -351,7 +355,7 @@ fn reload_sampler(
     let options = SenderSettings::from(&next.compiled.settings);
     // Constructing the client validates CA parsing before either thread adopts the new config.
     Client::new(&options.target)?;
-    sampler.finish_aggregates(wall_ms())?;
+    sampler.finish_aggregates(wall_ms(), state, Some((tx, true)))?;
     sampler.deliver(tx, state, true)?;
     send(tx, Message::Configure(options))?;
     *sampler = next;
@@ -398,12 +402,16 @@ fn sender_loop(
                 let rows = batch.rows.len() as u64;
                 let before = sink.stats();
                 if let Err(error) = sink.enqueue(batch) {
+                    if sink.requires_reopen() {
+                        return Err(format!("spool enqueue: {error}").into());
+                    }
                     let after = sink.stats();
-                    let admitted = after
-                        .buffered_rows
-                        .saturating_sub(before.buffered_rows)
-                        .saturating_add(after.rows_dropped.saturating_sub(before.rows_dropped));
-                    drop_rows(&state, rows.saturating_sub(admitted));
+                    let accounted = (u128::from(after.buffered_rows)
+                        + u128::from(after.rows_dropped))
+                    .saturating_sub(
+                        u128::from(before.buffered_rows) + u128::from(before.rows_dropped),
+                    );
+                    drop_rows(&state, u128::from(rows).saturating_sub(accounted) as u64);
                     add_error(&state, format!("spool enqueue: {error}"));
                 }
             }
@@ -433,6 +441,9 @@ fn sender_loop(
                     match flush_step(sink, client, &state) {
                         Ok(true) => (),
                         Ok(false) => break,
+                        Err(error) if sink.requires_reopen() => {
+                            return Err(format!("shutdown spool write: {error}").into());
+                        }
                         Err(error) => {
                             add_error(&state, format!("shutdown write: {error}"));
                             break;
@@ -463,6 +474,9 @@ fn sender_loop(
                                 }
                             }
                         }
+                        Err(error) if sink.requires_reopen() => {
+                            return Err(format!("spool write: {error}").into());
+                        }
                         Err(error) => {
                             add_error(&state, format!("write: {error}"));
                             next_attempt = Some(Instant::now() + backoff + jitter(backoff / 4));
@@ -486,10 +500,19 @@ fn sender_loop(
 }
 
 fn flush_step(sink: &mut Sink, client: &mut Client, state: &SharedState) -> Result<bool> {
-    let before = sink.stats().rows_sent;
+    let before = sink.stats();
     let now = Instant::now();
-    let advanced = sink.flush_step(client)?;
-    if advanced && sink.stats().rows_sent > before {
+    let advanced = match sink.flush_step(client) {
+        Ok(advanced) => advanced,
+        Err(error)
+            if !sink.requires_reopen() && sink.stats().rows_dropped > before.rows_dropped =>
+        {
+            add_error(state, format!("write: {error}"));
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    if advanced && sink.stats().rows_sent > before.rows_sent {
         let mut snapshot = state.lock().expect("state lock");
         snapshot.last_write_ms = Some(wall_ms());
         snapshot.send_ms = now.elapsed().as_millis() as u64;
@@ -530,12 +553,17 @@ struct Source {
     next: Instant,
 }
 
+struct PendingBatch {
+    batch: Batch,
+    bytes: usize,
+}
+
 struct Sampler {
     compiled: Compiled,
     sources: BTreeMap<String, Source>,
     latest: BTreeMap<String, Row>,
     aggregates: BTreeMap<(usize, String), (i64, Aggregates)>,
-    pending: BTreeMap<(usize, String), Batch>,
+    pending: BTreeMap<(usize, String), PendingBatch>,
     pending_bytes: usize,
     ordinal: u128,
     agent_cpu: Option<(Instant, u64)>,
@@ -655,28 +683,12 @@ impl Sampler {
             aggregate.1.update(plan, &values);
             return Ok(());
         }
-        if self.pending_bytes >= MEMORY_BATCH_BYTES * 2 {
-            drop_rows(state, 1);
-            return Ok(());
-        }
-        self.push_row(index, ts, values)
+        self.push_row(index, ts, values, state)
     }
 
-    fn push_row(&mut self, index: usize, ts: i64, values: Row) -> Result<()> {
+    fn push_row(&mut self, index: usize, ts: i64, values: Row, state: &SharedState) -> Result<()> {
         let plan = &self.compiled.plans[index];
         let window = plan.window(self.compiled.settings.raw.tables.shard, ts)?;
-        let batch = self
-            .pending
-            .entry((index, window.name.clone()))
-            .or_insert_with(|| Batch {
-                logical: plan.logical.clone(),
-                shard: window.name,
-                start_ms: window.start_ms,
-                end_ms: window.end_ms,
-                schema: plan.schema(),
-                rows: Vec::new(),
-                registry: format!("{}tables", self.compiled.settings.raw.tables.prefix),
-            });
         let row = plan.finish_row(
             &self.compiled.host,
             &self.compiled.labels,
@@ -684,17 +696,52 @@ impl Sampler {
             self.ordinal,
             values,
         );
+        let key = (index, window.name.clone());
+        // Charge the encoded row and either its comma or the new array's brackets.
+        let framing = if self.pending.contains_key(&key) {
+            1
+        } else {
+            2
+        };
+        let bytes = serde_json::to_vec(&row)?.len() + framing;
+        if bytes > MAX_PENDING_BYTES - self.pending_bytes {
+            drop_rows(state, 1);
+            return Ok(());
+        }
+        let pending = self.pending.entry(key).or_insert_with(|| PendingBatch {
+            bytes: 0,
+            batch: Batch {
+                logical: plan.logical.clone(),
+                shard: window.name,
+                start_ms: window.start_ms,
+                end_ms: window.end_ms,
+                schema: plan.schema(),
+                rows: Vec::new(),
+                registry: format!("{}tables", self.compiled.settings.raw.tables.prefix),
+            },
+        });
         self.ordinal = self.ordinal.wrapping_add(1);
-        self.pending_bytes += serde_json::to_vec(&row)?.len();
-        batch.rows.push(row);
+        self.pending_bytes += bytes;
+        pending.bytes += bytes;
+        pending.batch.rows.push(row);
         Ok(())
     }
 
-    fn finish_aggregates(&mut self, now: i64) -> Result<()> {
+    fn finish_aggregates(
+        &mut self,
+        now: i64,
+        state: &SharedState,
+        sender: Option<(&SyncSender<Message>, bool)>,
+    ) -> Result<()> {
         for ((index, _), (latest, aggregate)) in std::mem::take(&mut self.aggregates) {
+            if self.pending_bytes >= MEMORY_BATCH_BYTES
+                && let Some((tx, blocking)) = sender
+            {
+                self.deliver(tx, state, blocking)?;
+            }
             let values = aggregate.finish(&self.compiled.plans[index]);
             // Attribute each rollup to the latest contributing sample's shard.
-            self.push_row(index, latest.min(now), values)?;
+            self.push_row(index, latest.min(now), values, state)?;
         }
         Ok(())
     }
@@ -705,9 +752,8 @@ impl Sampler {
         state: &SharedState,
         blocking: bool,
     ) -> Result<()> {
-        self.pending_bytes = 0;
-        let mut pending = std::mem::take(&mut self.pending).into_iter();
-        while let Some((key, batch)) = pending.next() {
+        while let Some((key, PendingBatch { batch, bytes })) = self.pending.pop_first() {
+            self.pending_bytes -= bytes;
             if blocking {
                 send(tx, Message::Batch(batch))?;
                 continue;
@@ -715,13 +761,8 @@ impl Sampler {
             match tx.try_send(Message::Batch(batch)) {
                 Ok(()) => (),
                 Err(TrySendError::Full(Message::Batch(batch))) => {
-                    self.pending.insert(key, batch);
-                    self.pending.extend(pending);
-                    for batch in self.pending.values() {
-                        self.pending_bytes = self
-                            .pending_bytes
-                            .saturating_add(serde_json::to_vec(&batch.rows)?.len());
-                    }
+                    self.pending.insert(key, PendingBatch { batch, bytes });
+                    self.pending_bytes += bytes;
                     return Ok(());
                 }
                 Err(TrySendError::Full(_)) => unreachable!("only a batch was sent"),
@@ -779,14 +820,22 @@ pub fn sample_once(compiled: Compiled) -> Result<Vec<Batch>> {
     if let Some(error) = &state.lock().expect("state lock").last_error {
         return Err(error.clone().into());
     }
-    sampler.finish_aggregates(wall_ms())?;
-    Ok(sampler.pending.into_values().collect())
+    sampler.finish_aggregates(wall_ms(), &state, None)?;
+    let dropped = state.lock().expect("state lock").sampler_dropped;
+    if dropped > 0 {
+        return Err(format!("sample exceeded buffer limits ({dropped} rows dropped)").into());
+    }
+    Ok(sampler
+        .pending
+        .into_values()
+        .map(|pending| pending.batch)
+        .collect())
 }
 
 pub fn send_once(target: &TargetConfig, batches: Vec<Batch>) -> Result<()> {
-    let directory = state_dir().join("manual");
-    let _lock = lock(&directory)?;
     let mut client = Client::new(target)?;
+    let directory = state_dir().join("manual").join(client.destination_id());
+    let _lock = lock(&directory)?;
     let mut sink = Sink::open(&directory, 64 * 1024 * 1024)?;
     let dropped_before = sink.stats().rows_dropped;
     for batch in batches {

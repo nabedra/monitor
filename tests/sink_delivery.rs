@@ -1,5 +1,6 @@
 use nabedra_monitor::{
-    config::TargetConfig,
+    config::{Config, TargetConfig},
+    model,
     sink::{Batch, Client, Sink},
 };
 use serde_json::{Value, json};
@@ -10,7 +11,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -83,6 +84,56 @@ impl Drop for SenderProcess {
     }
 }
 
+fn daemon_config(server: &Server, host: &str) -> Value {
+    json!({
+        "target": {"url":format!("http://{}", server.address), "database":"monitor-test", "token":"fixture"},
+        "preset":"minimal", "host":host, "cloud_labels":false,
+        "tables":{"retention":"0"},
+        "collectors":{"cpu":false,"memory":false,"pressure":false,"system":false,"fs":false}
+    })
+}
+
+fn monitor_command(root: &Temp, config: &Value) -> Command {
+    let path = root.path().join("config.json");
+    fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nabedra-monitor"));
+    command
+        .arg("--config")
+        .arg(path)
+        .env("NABEDRA_MONITOR_STATE", root.path())
+        .env("NABEDRA_MONITOR_ROOT", root.path());
+    command
+}
+
+fn start_daemon(root: &Temp, config: &Value) -> SenderProcess {
+    SenderProcess(
+        monitor_command(root, config)
+            .arg("run")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn stop_daemon(process: &mut SenderProcess) -> std::process::ExitStatus {
+    assert_eq!(
+        unsafe { libc::kill(process.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    wait_for("the daemon did not stop", || process.0.try_wait().unwrap())
+}
+
+fn wait_for<T>(failure: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(value) = observe() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{failure}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn restart_replays_the_same_body_after_an_untrustworthy_reply() {
     for fault in [
@@ -120,15 +171,337 @@ fn restart_replays_the_same_body_after_an_untrustworthy_reply() {
 }
 
 #[test]
+fn a_recovered_terminal_rejection_releases_the_next_batch() {
+    let server = Server::start();
+    server.state.lock().unwrap().fault = Some(Fault::ValidationDisconnect);
+    let root = Temp::new();
+    {
+        let mut queue = Sink::open(root.path(), DISK).unwrap();
+        queue.enqueue(batch(&["invalid"])).unwrap();
+        queue.enqueue(batch(&["independent"])).unwrap();
+        assert!(queue.flush_step(&mut server.client()).is_err());
+        assert_eq!(queue.stats().buffered_rows, 2);
+        assert_eq!(queue.stats().rows_dropped, 0);
+    }
+    let mut resumed = Sink::open(root.path(), DISK).unwrap();
+    let mut client = server.client();
+    let error = resumed.flush_step(&mut client).unwrap_err();
+    assert!(error.to_string().contains("validation_error, not_applied"));
+    assert_eq!(resumed.stats().rows_dropped, 1);
+    assert!(resumed.flush_step(&mut client).unwrap());
+    assert_eq!(resumed.stats().rows_sent, 1);
+    assert_eq!(resumed.stats().buffered_rows, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.writes.len(), 3);
+    assert_eq!(state.writes[0], state.writes[1]);
+    assert_eq!(
+        state.by_name(SHARD).rows.keys().collect::<Vec<_>>(),
+        ["independent"]
+    );
+}
+
+#[test]
+fn a_definitive_request_limit_splits_in_place_and_replays_its_unconfirmed_chunk() {
+    let server = Server::start();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.row_limit = Some(2);
+        state.fault = Some(Fault::Disconnect);
+    }
+    let root = Temp::new();
+    let mut client = server.client();
+    let budget = {
+        let mut queue = Sink::open(root.path(), DISK).unwrap();
+        queue
+            .enqueue(batch(&["a", "b", "c", "oversize", "e", "f"]))
+            .unwrap();
+        queue.enqueue(batch(&["independent"])).unwrap();
+        let budget = queue.stats().buffered_bytes;
+        queue.set_max_disk(budget).unwrap();
+        assert!(queue.flush_step(&mut client).unwrap());
+        assert!(queue.flush_step(&mut client).unwrap());
+        assert!(queue.flush_step(&mut client).is_err());
+        assert_eq!(queue.stats().buffered_rows, 7);
+        assert_eq!(queue.stats().buffered_bytes, budget);
+        assert_eq!(queue.stats().rows_dropped, 0);
+        budget
+    };
+    let mut resumed = Sink::open(root.path(), budget).unwrap();
+    for _ in 0..8 {
+        match resumed.flush_step(&mut client) {
+            Ok(true) => (),
+            Ok(false) => break,
+            Err(error) => assert!(error.to_string().contains("limit_exceeded, not_applied")),
+        }
+    }
+    assert_eq!(resumed.stats().buffered_rows, 0);
+    assert_eq!(resumed.stats().buffered_bytes, 0);
+    assert_eq!(resumed.stats().rows_dropped, 1);
+    assert_eq!(resumed.stats().rows_sent, 6);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.writes[2], state.writes[3]);
+    assert_eq!(
+        state.by_name(SHARD).rows.keys().collect::<Vec<_>>(),
+        ["a", "b", "c", "e", "f", "independent"]
+    );
+}
+
+#[test]
+fn a_retired_bound_shard_releases_the_next_batch_without_recreating_old_data() {
+    let server = Server::start();
+    server.state.lock().unwrap().row_limit = Some(2);
+    let root = Temp::new();
+    let mut client = server.client();
+    let mut queue = Sink::open(root.path(), DISK).unwrap();
+    queue
+        .enqueue(batch(&[
+            "old_a", "old_b", "old_c", "old_d", "old_e", "old_f",
+        ]))
+        .unwrap();
+    assert!(queue.flush_step(&mut client).unwrap());
+    assert!(queue.flush_step(&mut client).unwrap());
+    assert!(queue.flush_step(&mut client).unwrap());
+    assert_eq!(queue.stats().rows_sent, 2);
+    server.state.lock().unwrap().fault = Some(Fault::StaleMissing);
+    assert!(queue.flush_step(&mut client).is_err());
+    assert_eq!(queue.stats().buffered_rows, 4);
+    assert_eq!(queue.stats().rows_dropped, 0);
+
+    server.state.lock().unwrap().fault = Some(Fault::Disconnect);
+    assert!(queue.flush_step(&mut client).is_err());
+    drop(queue);
+    let janitor_dir = Temp::new();
+    let mut janitor = Sink::open(janitor_dir.path(), DISK).unwrap();
+    janitor.retain(&mut client, "mon_", 21).unwrap();
+    server.state.lock().unwrap().receipts.clear();
+    assert!(
+        client
+            .tables("mon_")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut resumed = Sink::open(root.path(), DISK).unwrap();
+    let mut fresh = batch(&["fresh"]);
+    fresh.shard = "mon_cpu_20261204".into();
+    fresh.start_ms = 20;
+    fresh.end_ms = 30;
+    resumed.enqueue(fresh).unwrap();
+    let error = resumed.flush_step(&mut client).unwrap_err();
+    assert!(error.to_string().contains("removed shard"));
+    assert_eq!(resumed.stats().rows_dropped, 4);
+    assert!(resumed.flush_step(&mut client).unwrap());
+    assert_eq!(resumed.stats().rows_sent, 3);
+    assert_eq!(resumed.stats().buffered_rows, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.writes.len(), 7);
+    assert_eq!(state.writes[3], state.writes[4]);
+    assert_eq!(state.writes[4], state.writes[5]);
+    assert!(!state.names.contains_key(SHARD));
+    assert!(state.by_name("mon_cpu_20261204").rows.contains_key("fresh"));
+}
+
+#[test]
+fn changing_from_iso_week_to_month_keeps_both_windows_writable() {
+    let server = Server::start();
+    let root = Temp::new();
+    let mut queue = Sink::open(root.path(), DISK).unwrap();
+    let mut client = server.client();
+    let timestamp = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    for (mode, key) in [
+        ("week", "weekly"),
+        ("month", "monthly"),
+        ("week", "weekly_again"),
+    ] {
+        let mut raw = daemon_config(&server, "fixture");
+        raw["collectors"]["cpu"] = json!({});
+        raw["tables"]["shard"] = json!(mode);
+        let config: Config = serde_json::from_value(raw).unwrap();
+        let settings = config.settings(root.path()).unwrap();
+        let plans = model::build(&settings, &BTreeMap::new()).unwrap();
+        let window = plans[0]
+            .window(settings.raw.tables.shard, timestamp)
+            .unwrap();
+        let mut data = batch(&[key]);
+        data.logical = plans[0].logical.clone();
+        data.shard = window.name;
+        data.start_ms = window.start_ms;
+        data.end_ms = window.end_ms;
+        queue.enqueue(data).unwrap();
+        queue.flush(&mut client).unwrap();
+    }
+    let tables = client.tables("mon_").unwrap();
+    let tables = tables.as_array().unwrap();
+    assert_eq!(tables.len(), 2);
+    let state = server.state.lock().unwrap();
+    for (name, keys, start, end) in [
+        (
+            "mon_host_w202601",
+            vec!["weekly", "weekly_again"],
+            "2025-12-29",
+            "2026-01-05",
+        ),
+        (
+            "mon_host_m202601",
+            vec!["monthly"],
+            "2026-01-01",
+            "2026-02-01",
+        ),
+    ] {
+        let registered = tables.iter().find(|table| table["name"] == name).unwrap();
+        assert_eq!(registered["logical_table"], "mon_host");
+        for (field, date) in [("start_ts", start), ("end_ts", end)] {
+            let bound = chrono::DateTime::parse_from_rfc3339(&format!("{date}T00:00:00Z"))
+                .unwrap()
+                .timestamp_millis();
+            assert_eq!(registered[field], bound);
+        }
+        assert_eq!(state.by_name(name).rows.keys().collect::<Vec<_>>(), keys);
+    }
+    assert_eq!(queue.stats().rows_sent, 3);
+}
+
+#[test]
+fn a_daemon_exits_on_an_index_write_failure_and_recovers_the_acknowledged_batch() {
+    let server = Server::start();
+    let root = Temp::new();
+    let mut queue = Sink::open(root.path(), DISK).unwrap();
+    queue.enqueue(batch(&["committed"])).unwrap();
+    drop(queue);
+    let (arrived, release) = server.stall_next_write();
+    let config = daemon_config(&server, "fixture");
+    let mut daemon = start_daemon(&root, &config);
+    arrived.recv_timeout(Duration::from_secs(8)).unwrap();
+    let blocked = root.path().join("spool/index.tmp");
+    fs::create_dir(&blocked).unwrap();
+    release.send(()).unwrap();
+    let status = wait_for("daemon did not exit after the sink failed", || {
+        daemon.0.try_wait().unwrap()
+    });
+    assert!(!status.success());
+    fs::remove_dir(&blocked).unwrap();
+
+    let mut restarted = start_daemon(&root, &config);
+    wait_for("the restarted daemon did not confirm the batch", || {
+        let status: Value =
+            serde_json::from_slice(&fs::read(root.path().join("state.json")).ok()?).ok()?;
+        (status["rows_sent"] == 1 && status["buffered_rows"] == 0).then_some(())
+    });
+    assert!(stop_daemon(&mut restarted).success());
+    let queue = Sink::open(root.path(), DISK).unwrap();
+    assert_eq!(queue.stats().rows_sent, 1);
+    assert_eq!(queue.stats().rows_dropped, 0);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.writes.len(), 2);
+    assert_eq!(state.writes[0], state.writes[1]);
+    assert_eq!(state.by_name(SHARD).rows.len(), 1);
+}
+
+#[test]
+fn a_manual_sample_cannot_send_another_targets_backlog() {
+    let source = Server::start();
+    let destination = Server::start();
+    source.state.lock().unwrap().fault = Some(Fault::Disconnect);
+    let root = Temp::new();
+    let send_sample = |server: &Server, host| {
+        let mut config = daemon_config(server, host);
+        config["collectors"]["agent"] = json!({});
+        monitor_command(&root, &config)
+            .args(["test", "--send"])
+            .output()
+            .unwrap()
+    };
+    assert!(!send_sample(&source, "source").status.success());
+    let result = send_sample(&destination, "destination");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(destination.state.lock().unwrap().writes.len(), 1);
+    let result = send_sample(&source, "source");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let source = source.state.lock().unwrap();
+    assert_eq!(source.writes.len(), 3);
+    assert_eq!(source.writes[0], source.writes[1]);
+    assert_ne!(source.writes[1], source.writes[2]);
+}
+
+#[test]
+fn repeated_aggregate_flushes_bound_waiting_batches_and_count_overflow() {
+    let server = Server::start();
+    let root = Temp::new();
+    for pid in 1..=128 {
+        let process = root.path().join(format!("proc/{pid}"));
+        fs::create_dir_all(&process).unwrap();
+        fs::write(
+            process.join("stat"),
+            format!("{pid} (worker) S 1 1 1 0 0 0 0 0 0 0 10 0 0 0 20 0 2 0 1000 999 {pid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            process.join("cmdline"),
+            "worker ".to_owned() + &"x".repeat(4_080),
+        )
+        .unwrap();
+    }
+    let mut config = daemon_config(&server, "fixture");
+    config["interval"] = json!("1s");
+    config["flush"] = json!("1s");
+    config["labels"] = Value::Object(
+        (0..15)
+            .map(|index| (format!("label{index}"), json!("x".repeat(1_024))))
+            .collect(),
+    );
+    config["collectors"]["process"] = json!({
+        "top":128,"match":"worker","fields":["cmd","rss_b"],"aggregate":{"stats":["avg"]}
+    });
+    let (arrived, release) = server.stall_next_write();
+    let mut daemon = start_daemon(&root, &config);
+    arrived.recv_timeout(Duration::from_secs(8)).unwrap();
+    // The ~2.5 MiB rollup produces multiple messages each second. Hold the
+    // first reply until multiple flushes have hit the full eight-slot channel.
+    thread::sleep(Duration::from_secs(7));
+    release.send(()).unwrap();
+    assert!(stop_daemon(&mut daemon).success());
+
+    let status: Value =
+        serde_json::from_slice(&fs::read(root.path().join("state.json")).unwrap()).unwrap();
+    assert!(status["rows_dropped"].as_u64().unwrap() > 0);
+    assert_eq!(status["buffered_rows"], 0);
+    let state = server.state.lock().unwrap();
+    assert!(
+        state.writes.len() > 8,
+        "the stalled writer never filled its channel"
+    );
+    let mut sent = 0;
+    for body in &state.writes {
+        let envelope: Value = serde_json::from_slice(body).unwrap();
+        let rows = &envelope["payload"]["rows"];
+        assert!(serde_json::to_vec(rows).unwrap().len() <= 2 * 1024 * 1024);
+        sent += rows.as_array().unwrap().len();
+    }
+    assert_eq!(status["rows_sent"], sent);
+}
+
+#[test]
 fn a_duplicate_without_a_receipt_requires_every_row_and_value() {
     let server = Server::start();
     let root = Temp::new();
     let mut client = server.client();
     let mut queue = Sink::open(root.path(), DISK).unwrap();
-    for (keys, mismatch) in [
-        (["same_1", "same_2"], None),
-        (["missing_1", "missing_2"], Some(false)),
-        (["changed_1", "changed_2"], Some(true)),
+    for (keys, mismatch, sent, dropped) in [
+        (["same_1", "same_2"], None, 2, 0),
+        (["missing_1", "missing_2"], Some(false), 3, 2),
+        (["changed_1", "changed_2"], Some(true), 4, 4),
     ] {
         queue.enqueue(batch(&keys)).unwrap();
         server.state.lock().unwrap().fault = Some(Fault::Disconnect);
@@ -149,13 +522,19 @@ fn a_duplicate_without_a_receipt_requires_every_row_and_value() {
         }
         if mismatch.is_none() {
             assert!(queue.flush_step(&mut client).unwrap());
-            assert_eq!(queue.stats().rows_sent, 2);
         } else {
+            let mut independent = batch(&[keys[0]]);
+            independent.logical.push_str("_independent");
+            independent.shard.push_str("_independent");
+            queue.enqueue(independent).unwrap();
+            let before = queue.stats().rows_sent;
             assert!(queue.flush_step(&mut client).is_err());
-            assert_eq!(queue.stats().rows_sent, 2);
-            assert_eq!(queue.stats().buffered_rows, 2);
-            queue.clear().unwrap();
+            assert_eq!(queue.stats().rows_sent, before);
+            assert_eq!(queue.stats().buffered_rows, 1);
+            assert!(queue.flush_step(&mut client).unwrap());
         }
+        assert_eq!(queue.stats().rows_sent, sent);
+        assert_eq!(queue.stats().rows_dropped, dropped);
     }
 }
 
@@ -341,6 +720,8 @@ enum Fault {
     Unknown,
     Partial,
     WrongIdentity,
+    ValidationDisconnect,
+    StaleMissing,
 }
 
 #[derive(Default)]
@@ -349,7 +730,10 @@ struct State {
     tables: HashMap<String, Table>,
     writes: Vec<Vec<u8>>,
     receipts: HashMap<String, (Vec<u8>, usize)>,
+    invalid: HashMap<String, Vec<u8>>,
+    row_limit: Option<usize>,
     fault: Option<Fault>,
+    stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 struct Table {
@@ -396,6 +780,13 @@ impl Server {
 
     fn client(&self) -> Client {
         client(format!("http://{}", self.address))
+    }
+
+    fn stall_next_write(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, arrived) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        self.state.lock().unwrap().stall = Some((entered, stalled));
+        (arrived, release)
     }
 }
 
@@ -456,8 +847,21 @@ fn respond(connection: &mut TcpStream, shared: &Mutex<State>) -> bool {
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     let id = envelope["request_id"].as_str().unwrap();
     assert!(Uuid::parse_str(id).is_ok());
-    let mut state = shared.lock().unwrap();
-    if let Some((status, body)) = execute(&mut state, id, &envelope, bytes) {
+    let (response, stall) = {
+        let mut state = shared.lock().unwrap();
+        let response = execute(&mut state, id, &envelope, bytes);
+        let stall = if envelope["operation"] == "table.insert_many" {
+            state.stall.take()
+        } else {
+            None
+        };
+        (response, stall)
+    };
+    if let Some((entered, release)) = stall {
+        let _ = entered.send(());
+        let _ = release.recv_timeout(Duration::from_secs(25));
+    }
+    if let Some((status, body)) = response {
         reply(connection, status, body);
     }
     true
@@ -533,6 +937,19 @@ fn execute(state: &mut State, id: &str, envelope: &Value, bytes: Vec<u8>) -> Opt
         }
         "table.insert_many" => {
             state.writes.push(bytes.clone());
+            if matches!(state.fault, Some(Fault::StaleMissing)) {
+                state.fault = None;
+                return missing();
+            }
+            if let Some(receipt) = state.invalid.get(id) {
+                assert_eq!(&bytes, receipt);
+                return rejected(400, "validation_error", "invalid row");
+            }
+            if matches!(state.fault, Some(Fault::ValidationDisconnect)) {
+                state.fault = None;
+                state.invalid.insert(id.to_owned(), bytes);
+                return None;
+            }
             if let Some((receipt, count)) = state.receipts.get(id) {
                 assert_eq!(
                     &bytes, receipt,
@@ -544,6 +961,11 @@ fn execute(state: &mut State, id: &str, envelope: &Value, bytes: Vec<u8>) -> Opt
                 return missing();
             };
             let rows = payload["rows"].as_array().unwrap();
+            if state.row_limit.is_some_and(|limit| {
+                rows.len() > limit || rows.iter().any(|row| row["id"] == "oversize")
+            }) {
+                return rejected(413, "limit_exceeded", "request memory limit exceeded");
+            }
             for row in rows {
                 if table.rows.contains_key(row["id"].as_str().unwrap()) {
                     return duplicate();
@@ -572,6 +994,8 @@ fn execute(state: &mut State, id: &str, envelope: &Value, bytes: Vec<u8>) -> Opt
                         "request_id": Uuid::new_v4(), "data": rows.len(),
                     }),
                 )),
+                Some(Fault::ValidationDisconnect) => unreachable!(),
+                Some(Fault::StaleMissing) => unreachable!(),
             }
         }
         "table.drop" => {

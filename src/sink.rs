@@ -16,7 +16,7 @@ use std::{
 use uuid::Uuid;
 
 use client::{MAX_BODY, MAX_ROWS};
-use spool::{Prepared, Spool, Table};
+use spool::{Prepared, Settlement, Spool, Table};
 
 // The request identity and table UUID always fit this reserved framing space.
 const MAX_ROWS_BYTES: usize = MAX_BODY - 256;
@@ -53,6 +53,11 @@ impl Sink {
 
     pub fn stats(&self) -> Stats {
         self.spool.stats()
+    }
+
+    /// A disk failure left spool progress uncertain. Reopen before sending more data.
+    pub fn requires_reopen(&self) -> bool {
+        self.spool.requires_reopen()
     }
 
     pub fn set_max_disk(&mut self, max_disk: u64) -> Result<()> {
@@ -115,22 +120,23 @@ impl Sink {
         Ok(())
     }
 
-    /// Send at most one queued batch. A failed or uncertain send stays queued.
+    /// Try one queued write. An uncertain reply leaves its prepared request intact.
     pub fn flush_step(&mut self, client: &mut Client) -> Result<bool> {
         let Some(entry) = self.spool.first()?.cloned() else {
             return Ok(false);
         };
         let rows = self.spool.read(&entry)?;
+        let count = entry.active_rows();
+        let remaining = entry.remaining();
         let bound = entry
             .prepared
             .filter(|prepared| prepared.target == client.identity);
-        let first_attempt = bound.is_none();
         let prepared = match bound {
             Some(prepared) => prepared,
             None => {
                 let table = registry::ensure_table(client, &entry.table)?;
                 registry::register(client, &entry.table, &table)?;
-                let prepared = prepare(client, table.id);
+                let prepared = Prepared::new(client.destination_id(), table.id);
                 self.spool.prepare(prepared.clone())?;
                 prepared
             }
@@ -141,21 +147,40 @@ impl Sink {
         body.extend(&rows);
         body.extend(prepared.suffix.as_bytes());
         match client.send::<Value>(prepared.request_id, &body) {
-            Ok((count, _)) if insert_count(&count) == Some(entry.rows) => (),
+            Ok((result, _)) if insert_count(&result) == Some(count) => (),
             Ok(_) => return Err("Nabedra did not confirm the entire batch".into()),
-            Err(error)
-                if error.duplicate_key()
-                    && verify_rows(client, prepared.table_id, &entry.table, &rows, entry.rows)? => {
+            Err(error) if error.duplicate_key() => {
+                if !verify_rows(client, prepared.table_id, &entry.table, &rows, count)? {
+                    self.spool.finish(Settlement::Rejected)?;
+                    return Err(format!(
+                        "batch of {count} rows conflicts with stored rows ({error})"
+                    )
+                    .into());
+                }
             }
-            Err(error) if first_attempt && error.rejected(400, "validation_error") => {
-                self.spool.finish(false)?;
+            Err(error) if error.rejected(413, "limit_exceeded") && count > 1 => {
+                self.spool.split()?;
+                return Ok(true);
+            }
+            Err(error) if error.rejected(404, "not_found") => {
+                if registry::generation_exists(client, &entry.table, prepared.table_id)? {
+                    return Err(error.into());
+                }
+                self.spool.finish(Settlement::RemovedShard)?;
                 return Err(
-                    format!("batch of {} rows rejected by Nabedra ({error})", entry.rows).into(),
+                    format!("batch of {remaining} rows targets a removed shard ({error})").into(),
                 );
+            }
+            Err(error)
+                if error.rejected(400, "validation_error")
+                    || error.rejected(413, "limit_exceeded") =>
+            {
+                self.spool.finish(Settlement::Rejected)?;
+                return Err(format!("batch of {count} rows rejected by Nabedra ({error})").into());
             }
             Err(error) => return Err(error.into()),
         }
-        self.spool.finish(true)?;
+        self.spool.finish(Settlement::Sent)?;
         Ok(true)
     }
 
@@ -199,19 +224,6 @@ impl Sink {
             client.delete(registry.id, &row.id.to_string())?;
         }
         Ok(())
-    }
-}
-
-fn prepare(client: &Client, table_id: Uuid) -> Prepared {
-    let request_id = Uuid::new_v4();
-    Prepared {
-        target: client.identity.clone(),
-        table_id,
-        request_id,
-        prefix: format!(
-            r#"{{"request_id":"{request_id}","operation":"table.insert_many","payload":{{"table_id":"{table_id}","rows":"#
-        ),
-        suffix: "}}".to_owned(),
     }
 }
 
