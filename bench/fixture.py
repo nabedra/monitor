@@ -50,10 +50,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-binary", required=True)
     parser.add_argument("--monitor-binary", required=True)
-    parser.add_argument("--mode", choices=["journey", "sustain", "fleet"], required=True)
+    parser.add_argument("--mode", choices=["journey", "sustain", "fleet", "grouped"], required=True)
     parser.add_argument("--duration", type=float, default=1800)
     parser.add_argument("--out", required=True)
     parser.add_argument("--accelerated", action="store_true")
+    parser.add_argument("--hosts", type=int)
+    parser.add_argument("--preload", type=int)
     args = parser.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -146,9 +148,13 @@ def main():
             return process
         process = start()
         target_out = out / args.mode
-        run = [sys.executable,str(Path(__file__).with_name("monitor.py")),args.mode,
+        driver = "grouped_flush.py" if args.mode == "grouped" else "monitor.py"
+        run = [sys.executable,str(Path(__file__).with_name(driver)),args.mode,
             "--binary",str(Path(args.monitor_binary).resolve()),"--url",connection.url,"--ca",str(ca),
             "--out",str(target_out),"--duration",str(args.duration)]
+        if args.mode == "grouped":
+            require(args.hosts is not None and args.preload is not None, "grouped mode needs --hosts and --preload")
+            run.extend(["--hosts", str(args.hosts), "--preload", str(args.preload)])
         if args.accelerated:
             run.append("--accelerated")
         subprocess.run(run,check=True)

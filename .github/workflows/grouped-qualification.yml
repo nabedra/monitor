@@ -1,0 +1,65 @@
+name: Monitor grouped flush qualification
+
+on:
+  push:
+    branches: [nabedra/monitor-batch-qualification]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  MONITOR_REVISION: abd74211909ea1278f904c6ba2c18ea0c6b2db74
+  ACCEPTANCE_RUN: '47115790613'
+  PACKAGE_RUN: '47115790629'
+
+jobs:
+  grouped:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        hosts: [10, 50, 200]
+        preload: [0, 10000]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Confirm binary workflow provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ACCEPTANCE_RUN" --jq .head_sha)" = "$MONITOR_REVISION"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" --jq .head_sha)" = "$MONITOR_REVISION"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: acceptance-binaries
+          path: acceptance-bin
+          run-id: ${{ env.ACCEPTANCE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: monitor-amd64
+          path: package
+          run-id: ${{ env.PACKAGE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Verify the shipped binary and database
+        run: |
+          sha256sum -c acceptance-bin/SHA256SUMS
+          (cd package && sha256sum -c SHA256SUMS)
+          chmod +x acceptance-bin/nabedra-db package/nabedra-monitor
+          acceptance-bin/nabedra-db --version
+          package/nabedra-monitor --version
+      - run: python3 -m pip install 'boto3==1.42.8'
+      - name: Offer two full flushes per phased synthetic host
+        run: |
+          python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db \
+            --monitor-binary package/nabedra-monitor --mode grouped --duration 120 \
+            --hosts ${{ matrix.hosts }} --preload ${{ matrix.preload }} --out evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: grouped-${{ matrix.hosts }}-${{ matrix.preload }}
+          path: |
+            evidence/**
+            !evidence/**/*.key
+          retention-days: 7
