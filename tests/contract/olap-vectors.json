@@ -433,13 +433,14 @@
       "operation": "create",
       "response": {
         "status": 409,
-        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"conflict\",\"message\":\"table already exists\",\"outcome\":\"not_applied\"}}"
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"conflict\",\"message\":\"table name already exists\",\"outcome\":\"not_applied\"}}"
       },
       "error": {
         "type": "ConflictError",
         "status_code": 409,
         "code": "conflict",
-        "outcome": "not_applied"
+        "outcome": "not_applied",
+        "message": "table name already exists"
       }
     },
     {
