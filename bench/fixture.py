@@ -148,11 +148,12 @@ def main():
             envelope = api.envelope("table.insert_many",{"table_id":replay_id,"rows":[{"id":"replayed","value":42}]})
             decision = api.send(envelope)
             stop(process)
-            # The released server does not enable SO_REUSEADDR on its listener.
-            # Reopen the same persistent database on a fresh endpoint instead of
-            # waiting for the old TCP port's TIME_WAIT interval.
+            # Reopen the same persistent database on a fresh loopback endpoint.
+            # Released 0.4.0 requires an explicit cold-start fence for this
+            # standalone runtime after the prior process has fully stopped.
             db_port = port()
             command[command.index("--port") + 1] = str(db_port)
+            command.append("--cold-start")
             connection.url = f"https://127.0.0.1:{db_port}"
             api = API(connection)
             fixture_record["restart_url"] = connection.url
@@ -168,6 +169,7 @@ def main():
                         "server restart changed stored count")
             report["server_restart_preserved_counts_and_registry"] = True
             report["server_restart_replay_exactly_once"] = True
+            report["server_restart_mode"] = "cold-start fence after complete shutdown, same S3 namespace"
             write(target_out / "report.json",report)
         objects = s3.list_objects_v2(Bucket=bucket).get("Contents",[])
         write(out / "object-store-summary.json",dict(objects=len(objects),bytes=sum(o["Size"] for o in objects),
