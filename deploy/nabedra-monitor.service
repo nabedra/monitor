@@ -1,0 +1,29 @@
+[Unit]
+Description=Nabedra Monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/nabedra-monitor/nabedra-monitor run --config /etc/nabedra-monitor/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2s
+DynamicUser=yes
+StateDirectory=nabedra-monitor
+StateDirectoryMode=0700
+LoadCredential=token:/etc/nabedra-monitor/token
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+UMask=0077
+CapabilityBoundingSet=
+Nice=10
+CPUQuota=5%
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

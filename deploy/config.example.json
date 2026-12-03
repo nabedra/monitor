@@ -1,0 +1,18 @@
+{
+  "target": {
+    "url": "https://example.db.nabedra.com",
+    "database": "ops",
+    "token": "${NABEDRA_TOKEN}"
+  },
+  "preset": "standard",
+  "labels": {
+    "env": "prod",
+    "service": "api"
+  },
+  "tables": {
+    "prefix": "mon_",
+    "shard": "day",
+    "retention": "14d",
+    "buckets": ["1m", "1h"]
+  }
+}

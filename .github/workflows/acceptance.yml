@@ -1,0 +1,149 @@
+name: Monitor acceptance
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sustained:
+        description: Run the real 30-minute standard and one-hour footprint measurements
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+  MONITOR_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
+      - run: |
+          rustup toolchain install 1.94.1 --profile minimal --target x86_64-unknown-linux-musl
+          rustup override set 1.94.1
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: acceptance-1.94.1-musl
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build monitor and published production database
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl --timings
+          cargo install nabedra-database --version '=0.4.0' --no-default-features --features olap,s3 --locked --root "$RUNNER_TEMP/database" --timings
+          "$RUNNER_TEMP/database/bin/nabedra-db" --version
+          mkdir -p acceptance-bin
+          cp target/x86_64-unknown-linux-musl/release/nabedra-monitor acceptance-bin/
+          cp "$RUNNER_TEMP/database/bin/nabedra-db" acceptance-bin/
+          sha256sum acceptance-bin/* > acceptance-bin/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: acceptance-binaries
+          path: acceptance-bin/
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: acceptance-build-timings
+          path: target/cargo-timings/
+          retention-days: 7
+
+  real-server:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: acceptance-binaries
+          path: acceptance-bin
+      - run: chmod +x acceptance-bin/*
+      - run: python3 -m pip install 'boto3==1.42.8'
+      - name: Full CLI rows, registry, persisted server restart
+        run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode journey --out evidence/journey
+      - name: Accelerated real daemon and resource smoke
+        run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode sustain --duration 15 --accelerated --out evidence/smoke
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: real-server-evidence
+          path: |
+            evidence/**
+            !evidence/**/*.key
+          retention-days: 14
+
+  fleet:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: acceptance-binaries
+          path: acceptance-bin
+      - run: chmod +x acceptance-bin/*
+      - run: python3 -m pip install 'boto3==1.42.8'
+      - name: Offered versus achieved 10, 50 and 200 host load, empty and 10k-row shards
+        run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode fleet --duration 120 --out evidence/fleet
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: fleet-evidence
+          path: |
+            evidence/**
+            !evidence/**/*.key
+          retention-days: 14
+
+  sustained:
+    if: (github.event_name == 'workflow_dispatch' && inputs.sustained) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'qualify-monitor'))
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: standard-30min
+            seconds: 1800
+          - label: footprint-1h
+            seconds: 3600
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: acceptance-binaries
+          path: acceptance-bin
+      - run: chmod +x acceptance-bin/*
+      - run: python3 -m pip install 'boto3==1.42.8'
+      - name: Measure standard collection without accelerating cadence
+        run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode sustain --duration ${{ matrix.seconds }} --out evidence/${{ matrix.label }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ${{ matrix.label }}-evidence
+          path: |
+            evidence/**
+            !evidence/**/*.key
+          retention-days: 14

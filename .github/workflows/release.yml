@@ -1,0 +1,116 @@
+name: Monitor package and release
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish the checked-out version tag to crates.io, GitHub and GHCR
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  crate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: cargo package --locked
+
+  static:
+    name: Static Linux binary (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils musl-tools
+          rustup target add "${{ matrix.target }}"
+      - env:
+          CC: musl-gcc
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Stage and verify artifacts
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir -p "deploy/dist/${{ matrix.arch }}"
+          cp "target/${{ matrix.target }}/release/nabedra-monitor" "deploy/dist/${{ matrix.arch }}/nabedra-monitor"
+          cd "deploy/dist/${{ matrix.arch }}"
+          ./nabedra-monitor --version
+          if ! program_headers=$(readelf --wide --file-header --program-headers nabedra-monitor 2>&1) ||
+             ! dynamic_tags=$(readelf --wide --dynamic nabedra-monitor 2>&1) ||
+             grep -q '^readelf:' <<< "$program_headers"$'\n'"$dynamic_tags"; then
+            printf '%s\n' "$program_headers" "${dynamic_tags:-}" >&2
+            exit 1
+          fi
+          grep -q '^ELF Header:$' <<< "$program_headers"
+          grep -q '^Program Headers:$' <<< "$program_headers"
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<< "$program_headers" ||
+             grep -Fq '(NEEDED)' <<< "$dynamic_tags"; then
+            echo "nabedra-monitor requires a dynamic loader or shared library" >&2
+            exit 1
+          fi
+          sha256sum nabedra-monitor > SHA256SUMS
+      - run: |
+          docker build --tag monitor-package -f deploy/Dockerfile deploy
+          docker run --rm monitor-package --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: monitor-${{ matrix.arch }}
+          path: deploy/dist/${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'tag'
+    needs: [crate, static]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: monitor-*
+          path: artifacts
+      - name: Verify tag and stage artifacts
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "${GITHUB_REF_NAME}" = "v${version}"
+          mkdir -p deploy/dist release
+          for arch in amd64 arm64; do
+            (cd "artifacts/monitor-${arch}" && sha256sum -c SHA256SUMS)
+            install -D -m 0755 "artifacts/monitor-${arch}/nabedra-monitor" "deploy/dist/${arch}/nabedra-monitor"
+            install -m 0755 "deploy/dist/${arch}/nabedra-monitor" "release/nabedra-monitor-linux-${arch}"
+          done
+          (cd release && sha256sum nabedra-monitor-linux-* > SHA256SUMS)
+      - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+      - name: Publish multi-architecture image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            -t "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME#v}" -f deploy/Dockerfile deploy
+      - name: Attach binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes release/*

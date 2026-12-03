@@ -1,0 +1,25 @@
+# Merge the container and volumes into properties.template in Container Apps.
+containers:
+  - name: nabedra-monitor
+    image: ghcr.io/nabedra/monitor:0.1.0
+    args: ["run", "--config", "/config/config.json"]
+    env:
+      - name: NABEDRA_TOKEN
+        secretRef: nabedra-token
+    resources:
+      cpu: 0.25
+      memory: 0.5Gi
+    volumeMounts:
+      - volumeName: monitor-config
+        mountPath: /config
+      - volumeName: monitor-state
+        mountPath: /var/lib/nabedra-monitor
+volumes:
+  - name: monitor-config
+    storageType: AzureFile
+    storageName: monitor-config
+    mountOptions: "ro"
+  - name: monitor-state
+    storageType: AzureFile
+    storageName: monitor-state
+    mountOptions: "uid=65532,gid=65532,dir_mode=0700,file_mode=0600"

@@ -1,0 +1,986 @@
+{
+  "input": {
+    "table": "users",
+    "monitor_table": "mon_host_20261202",
+    "table_id": "00000000-0000-0000-0000-000000000010",
+    "minimum_age": "9007199254740993",
+    "insert_age": "9223372036854775807",
+    "insert_id": "雪",
+    "limit": 2
+  },
+  "operations": {
+    "create": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.create\",\"payload\":{\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}}"
+      },
+      "result": {
+        "name": "mon_host_20261202",
+        "table_id": "00000000-0000-0000-0000-000000000011"
+      }
+    },
+    "insert_many": {
+      "setup": [
+        "create"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert_many\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\",\"rows\":[{\"active\":true,\"age\":9223372036854775807,\"id\":\"雪\"},{\"active\":false,\"age\":9007199254740993,\"id\":\"second\"}]}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":2}"
+      },
+      "result": 2
+    },
+    "list_unsupported": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"unsupported_operation\",\"message\":\"unsupported operation\",\"outcome\":\"not_applied\"}}"
+      },
+      "result": null
+    },
+    "list": {
+      "setup": [
+        "list_unsupported"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list\",\"payload\":{}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"00000000-0000-0000-0000-000000000011\",\"name\":\"mon_host_20261202\",\"schema\":{\"active\":\"bool\",\"age\":\"int64\",\"id\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\",\"column_ids\":{\"active\":1,\"age\":2,\"id\":3}}]}"
+      },
+      "result": [
+        {
+          "name": "mon_host_20261202",
+          "table_id": "00000000-0000-0000-0000-000000000011"
+        }
+      ]
+    },
+    "drop": {
+      "setup": [
+        "create"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.drop\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000011\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":null}"
+      },
+      "result": null
+    },
+    "membership_first": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"accounts\",\"table_id\":\"00000000-0000-0000-0000-000000000009\"}],\"next\":\"00000000-0000-0000-0000-000000000100\"}}"
+      },
+      "result": null
+    },
+    "membership_empty": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000100\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[],\"next\":\"00000000-0000-0000-0000-000000000101\"}}"
+      },
+      "result": null
+    },
+    "membership_transient": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000101\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"storage_unavailable\",\"message\":\"try again\",\"outcome\":\"not_applied\"}}"
+      },
+      "result": null
+    },
+    "membership": {
+      "setup": [
+        "membership_first",
+        "membership_empty"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.list_page\",\"payload\":{\"limit\":100,\"cursor\":\"00000000-0000-0000-0000-000000000101\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"users\",\"table_id\":\"00000000-0000-0000-0000-000000000010\"}],\"next\":null}}"
+      },
+      "result": [
+        {
+          "name": "accounts",
+          "table_id": "00000000-0000-0000-0000-000000000009"
+        },
+        {
+          "name": "users",
+          "table_id": "00000000-0000-0000-0000-000000000010"
+        }
+      ]
+    },
+    "describe_id": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.describe_id\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"schema\":{\"id\":\"utf8\",\"age\":\"int64\",\"active\":\"bool\"},\"key\":\"id\",\"format\":\"parquet\",\"nullable_columns\":[\"age\"],\"column_ids\":{\"id\":1,\"age\":2,\"active\":3}}}"
+      },
+      "result": {
+        "name": "users",
+        "table_id": "00000000-0000-0000-0000-000000000010"
+      }
+    },
+    "count_unbounded": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":null,\"group_by\":null,\"aggregates\":null,\"order_by\":null,\"limit\":null}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"18446744073709551617\"}"
+      },
+      "result": "18446744073709551617"
+    },
+    "describe": {
+      "setup": [],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.describe\",\"payload\":{\"name\":\"users\"}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"id\":\"00000000-0000-0000-0000-000000000010\",\"name\":\"users\",\"schema\":{\"id\":\"utf8\",\"age\":\"int64\",\"active\":\"bool\"},\"key\":\"id\",\"format\":\"parquet\"}}"
+      },
+      "result": null
+    },
+    "collect": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775807}]}"
+      },
+      "result": [
+        {
+          "id": "雪",
+          "age": "9223372036854775807"
+        }
+      ]
+    },
+    "count": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"2\"}"
+      },
+      "result": "2"
+    },
+    "explain": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.explain\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":{\"op\":\"and\",\"args\":[{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},{\"op\":\"eq\",\"column\":\"active\",\"value\":true}]},\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":true},\"limit\":2}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"project id, age\"}"
+      },
+      "result": "project id, age"
+    },
+    "insert": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"table.insert\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"row\":{\"id\":\"雪\",\"age\":9223372036854775807,\"active\":true}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":null}"
+      },
+      "result": null
+    },
+    "collect_defaults": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":[\"id\",\"age\"],\"filter\":null,\"group_by\":null,\"aggregates\":null,\"order_by\":{\"column\":\"age\",\"desc\":false},\"limit\":null}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775807}]}"
+      },
+      "result": [
+        {
+          "id": "雪",
+          "age": "9223372036854775807"
+        }
+      ]
+    },
+    "aggregate": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":{\"op\":\"ge\",\"column\":\"age\",\"value\":9007199254740993},\"group_by\":[\"active\"],\"aggregates\":[{\"name\":\"people\",\"fn\":\"count\",\"column\":null},{\"name\":\"total_age\",\"fn\":\"sum\",\"column\":\"age\"},{\"name\":\"mean_age\",\"fn\":\"avg\",\"column\":\"age\"},{\"name\":\"first_id\",\"fn\":\"min\",\"column\":\"id\"},{\"name\":\"oldest\",\"fn\":\"max\",\"column\":\"age\"}],\"order_by\":{\"column\":\"total_age\",\"desc\":true},\"limit\":2}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"18446744073709551617\",\"total_age\":9223372036854775806,\"mean_age\":4.611686018427388e+18,\"first_id\":\"9007199254740993\",\"oldest\":4611686018427387903}]}"
+      },
+      "result": [
+        {
+          "active": true,
+          "people": "18446744073709551617",
+          "total_age": "9223372036854775806",
+          "mean_age": 4.611686018427388e+18,
+          "first_id": "9007199254740993",
+          "oldest": "4611686018427387903"
+        }
+      ]
+    },
+    "aggregate_empty": {
+      "setup": [
+        "describe"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/v1/operations",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"table_id\":\"00000000-0000-0000-0000-000000000010\",\"query\":{\"select\":null,\"filter\":null,\"group_by\":null,\"aggregates\":[{\"name\":\"people\",\"fn\":\"count\",\"column\":null},{\"name\":\"total_age\",\"fn\":\"sum\",\"column\":\"age\"},{\"name\":\"mean_age\",\"fn\":\"avg\",\"column\":\"age\"},{\"name\":\"first_id\",\"fn\":\"min\",\"column\":\"id\"}],\"order_by\":null,\"limit\":null}}}",
+        "headers": {
+          "authorization": "Bearer fixture",
+          "x-nabedra-database": "analytics-v1",
+          "content-type": "application/json"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":\"0\",\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
+      },
+      "result": [
+        {
+          "people": "0",
+          "total_age": "0",
+          "mean_age": null,
+          "first_id": null
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "create returns the new table identity",
+      "operation": "create"
+    },
+    {
+      "name": "create rejects a name conflict",
+      "operation": "create",
+      "response": {
+        "status": 409,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"conflict\",\"message\":\"table name already exists\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "ConflictError",
+        "status_code": 409,
+        "code": "conflict",
+        "outcome": "not_applied",
+        "message": "table name already exists"
+      }
+    },
+    {
+      "name": "batch insert preserves wide integers and returns the full numeric count",
+      "operation": "insert_many"
+    },
+    {
+      "name": "partial batch confirmation leaves the write uncertain",
+      "operation": "insert_many",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":1}"
+      },
+      "error": {
+        "type": "UnknownOutcomeError",
+        "status_code": 200,
+        "code": "outcome_unknown",
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "legacy table list returns descriptors on unsupported pagination",
+      "operation": "list"
+    },
+    {
+      "name": "legacy table list accepts an empty catalog",
+      "operation": "list",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[]}"
+      },
+      "result": []
+    },
+    {
+      "name": "drop uses the table identity and accepts null",
+      "operation": "drop"
+    },
+    {
+      "name": "drop reports a missing table generation",
+      "operation": "drop",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "count exceeds u64 with exact decimal digits",
+      "operation": "count_unbounded"
+    },
+    {
+      "name": "count exceeds JavaScript's safe integer boundary",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"9007199254740993\"}"
+      },
+      "result": "9007199254740993"
+    },
+    {
+      "name": "OLTP numeric count keeps its exact u64 value",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":18446744073709551615}"
+      },
+      "result": "18446744073709551615"
+    },
+    {
+      "name": "OLTP numeric count must fit u64",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":18446744073709551616}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"01\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"01\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"-1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"-1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"+1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"+1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1.0\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1.0\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1e1\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1e1\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"1\\n\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"1\\n\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count rejects \"١\"",
+      "operation": "count_unbounded",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"١\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "membership follows ordered pages including an empty continuation",
+      "operation": "membership"
+    },
+    {
+      "name": "retry resends the same membership cursor",
+      "operation": "membership",
+      "setup": [
+        "membership_first",
+        "membership_empty",
+        "membership_transient"
+      ]
+    },
+    {
+      "name": "membership expiry reports not found without restarting",
+      "operation": "membership",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table list cursor not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "membership checks ordering across empty pages",
+      "operation": "membership",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[{\"name\":\"accounts\",\"table_id\":\"00000000-0000-0000-0000-000000000009\"}],\"next\":null}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "membership rejects an unchanged cursor",
+      "operation": "membership",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":{\"entries\":[],\"next\":\"00000000-0000-0000-0000-000000000101\"}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "description takes an exact membership ID",
+      "operation": "describe_id"
+    },
+    {
+      "name": "description reports a dropped generation",
+      "operation": "describe_id",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"not_found\",\"message\":\"table not found\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "NotFoundError",
+        "status_code": 404,
+        "code": "not_found",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "projected rows preserve int64 and Unicode",
+      "operation": "collect"
+    },
+    {
+      "name": "omitted query options use the shared defaults",
+      "operation": "collect_defaults"
+    },
+    {
+      "name": "count respects the query limit",
+      "operation": "count"
+    },
+    {
+      "name": "explain decodes text",
+      "operation": "explain"
+    },
+    {
+      "name": "insert encodes an int64 and accepts null",
+      "operation": "insert"
+    },
+    {
+      "name": "typed read rejection",
+      "operation": "collect",
+      "response": {
+        "status": 429,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"overloaded\",\"message\":\"query queue full\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "OverloadedError",
+        "status_code": 429,
+        "code": "overloaded",
+        "outcome": "not_applied",
+        "message": "query queue full"
+      }
+    },
+    {
+      "name": "confirmed write rejection",
+      "operation": "insert",
+      "response": {
+        "status": 409,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"conflict\",\"message\":\"duplicate key\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "ConflictError",
+        "status_code": 409,
+        "code": "conflict",
+        "outcome": "not_applied",
+        "message": "duplicate key"
+      }
+    },
+    {
+      "name": "server reports an unknown write",
+      "operation": "insert",
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"outcome_unknown\",\"message\":\"commit uncertain\",\"outcome\":\"unknown\"}}"
+      },
+      "error": {
+        "type": "UnknownOutcomeError",
+        "status_code": 503,
+        "code": "outcome_unknown",
+        "outcome": "unknown",
+        "message": "commit uncertain"
+      }
+    },
+    {
+      "name": "a read the server could not finish is a retryable transport error",
+      "operation": "count",
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"outcome_unknown\",\"message\":\"result unavailable\",\"outcome\":\"unknown\"}}"
+      },
+      "error": {
+        "type": "TransportError",
+        "status_code": 503,
+        "code": "outcome_unknown",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "a collect the server could not finish is a retryable transport error",
+      "operation": "collect",
+      "response": {
+        "status": 503,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"outcome_unknown\",\"message\":\"result unavailable\",\"outcome\":\"unknown\"}}"
+      },
+      "error": {
+        "type": "TransportError",
+        "status_code": 503,
+        "code": "outcome_unknown",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "duplicate JSON fields",
+      "operation": "count",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":1,\"data\":2}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "float token for count",
+      "operation": "count",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":1.0}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count exceeds limit",
+      "operation": "count",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":\"3\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "projected int64 exceeds range",
+      "operation": "collect",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":9223372036854775808}]}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "row has an unexpected column",
+      "operation": "collect",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"id\":\"雪\",\"age\":1,\"active\":true}]}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "reply echoes another request ID",
+      "operation": "explain",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"00000000-0000-0000-0000-000000000001\",\"data\":\"plan\"}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "error code disagrees with status",
+      "operation": "explain",
+      "response": {
+        "status": 404,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"overloaded\",\"message\":\"bad\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 404,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "truncated JSON",
+      "operation": "explain",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "invalid success body leaves the write uncertain",
+      "operation": "insert",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":true}"
+      },
+      "error": {
+        "type": "UnknownOutcomeError",
+        "status_code": 200,
+        "code": "outcome_unknown",
+        "outcome": "unknown"
+      }
+    },
+    {
+      "name": "aggregates carry group keys, then aggregates in request order",
+      "operation": "aggregate"
+    },
+    {
+      "name": "an aggregate without group_by over no rows has null avg and min",
+      "operation": "aggregate_empty"
+    },
+    {
+      "name": "the server rejects an aggregate query",
+      "operation": "aggregate",
+      "response": {
+        "status": 400,
+        "body": "{\"request_id\":\"@request_id\",\"error\":{\"code\":\"validation_error\",\"message\":\"order_by must name an aggregate output column\",\"outcome\":\"not_applied\"}}"
+      },
+      "error": {
+        "type": "ValidationError",
+        "status_code": 400,
+        "code": "validation_error",
+        "outcome": "not_applied"
+      }
+    },
+    {
+      "name": "a grouped aggregate is never null",
+      "operation": "aggregate",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"active\":true,\"people\":\"2\",\"total_age\":2,\"mean_age\":null,\"first_id\":\"雪\",\"oldest\":1}]}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "count is an integer",
+      "operation": "aggregate_empty",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[{\"people\":0.0,\"total_age\":0,\"mean_age\":null,\"first_id\":null}]}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    },
+    {
+      "name": "an aggregate without group_by returns one row",
+      "operation": "aggregate_empty",
+      "response": {
+        "status": 200,
+        "body": "{\"request_id\":\"@request_id\",\"data\":[]}"
+      },
+      "error": {
+        "type": "ProtocolError",
+        "status_code": 200,
+        "code": "protocol_error",
+        "outcome": null
+      }
+    }
+  ]
+}
