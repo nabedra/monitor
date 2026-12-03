@@ -244,10 +244,10 @@ impl Client {
         let table = match self.table(&name, &schema) {
             Ok(table) => table,
             Err(error) => {
-                if let Ok(Some(table)) = self.describe(&name) {
-                    if super::registry::matches(&table, &name, &schema) {
-                        let _ = self.drop_table(table.id);
-                    }
+                if let Ok(Some(table)) = self.describe(&name)
+                    && super::registry::matches(&table, &name, &schema)
+                {
+                    let _ = self.drop_table(table.id);
                 }
                 return Err(error);
             }

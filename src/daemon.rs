@@ -70,7 +70,7 @@ impl Compiled {
     }
 }
 
-#[derive(Clone, Default, Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct State {
     pub target: String,
     #[serde(default)]
@@ -188,7 +188,7 @@ pub fn read_state(state_dir: &Path) -> Result<State> {
     }
 }
 
-fn publish_state(directory: &Path, shared: &SharedState) -> Result<()> {
+fn publish_state(directory: &Path, shared: &SharedState) -> Result<State> {
     let mut snapshot = shared.lock().expect("state lock");
     snapshot.updated_ms = wall_ms();
     config::atomic_write(
@@ -196,7 +196,7 @@ fn publish_state(directory: &Path, shared: &SharedState) -> Result<()> {
         &serde_json::to_vec(&*snapshot)?,
         0o600,
     )?;
-    Ok(())
+    Ok(snapshot.clone())
 }
 
 pub fn wall_ms() -> i64 {
@@ -387,6 +387,7 @@ fn sender_loop(
     let mut next_retention = Instant::now();
     let mut backoff = Duration::from_secs(1);
     let mut next_state = Instant::now();
+    let mut last_published = state.lock().expect("state lock").clone();
     loop {
         if flush.swap(false, Ordering::Relaxed) && next_attempt.is_none() {
             next_attempt = Some(Instant::now());
@@ -421,30 +422,34 @@ fn sender_loop(
                     snapshot.buffer_epoch = options.buffer_epoch;
                 }
                 update_stats(&state, sink);
-                publish_state(directory, &state)?;
+                last_published = publish_state(directory, &state)?;
                 next_attempt = Some(Instant::now());
                 next_retention = Instant::now();
                 backoff = Duration::from_secs(1);
             }
             Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    match flush_step(sink, client, &state) {
+                        Ok(true) => (),
+                        Ok(false) => break,
+                        Err(error) => {
+                            add_error(&state, format!("shutdown write: {error}"));
+                            break;
+                        }
+                    }
+                }
                 update_stats(&state, sink);
-                return publish_state(directory, &state);
+                publish_state(directory, &state)?;
+                return Ok(());
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
                 if next_attempt.is_some_and(|deadline| now >= deadline) {
-                    let before = sink.stats().rows_sent;
-                    let result = sink.flush_step(client);
-                    match result {
+                    match flush_step(sink, client, &state) {
                         Ok(advanced) => {
                             next_attempt = advanced.then_some(Instant::now());
                             backoff = Duration::from_secs(1);
-                            if advanced && sink.stats().rows_sent > before {
-                                let mut snapshot = state.lock().expect("state lock");
-                                snapshot.last_write_ms = Some(wall_ms());
-                                snapshot.send_ms = now.elapsed().as_millis() as u64;
-                                snapshot.last_error = None;
-                            }
                             if options.retention > Duration::ZERO && now >= next_retention {
                                 if let Err(error) = sink.retain(
                                     client,
@@ -469,12 +474,28 @@ fn sender_loop(
         }
         if Instant::now() >= next_state {
             update_stats(&state, sink);
-            if let Err(error) = publish_state(directory, &state) {
-                add_error(&state, format!("state file: {error}"));
+            if *state.lock().expect("state lock") != last_published {
+                match publish_state(directory, &state) {
+                    Ok(snapshot) => last_published = snapshot,
+                    Err(error) => add_error(&state, format!("state file: {error}")),
+                }
             }
             next_state = Instant::now() + Duration::from_secs(1);
         }
     }
+}
+
+fn flush_step(sink: &mut Sink, client: &mut Client, state: &SharedState) -> Result<bool> {
+    let before = sink.stats().rows_sent;
+    let now = Instant::now();
+    let advanced = sink.flush_step(client)?;
+    if advanced && sink.stats().rows_sent > before {
+        let mut snapshot = state.lock().expect("state lock");
+        snapshot.last_write_ms = Some(wall_ms());
+        snapshot.send_ms = now.elapsed().as_millis() as u64;
+        snapshot.last_error = None;
+    }
+    Ok(advanced)
 }
 
 fn min_deadline(attempt: Option<Instant>, periodic: Instant) -> Instant {

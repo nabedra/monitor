@@ -231,10 +231,7 @@ pub fn uninstall(purge: bool) -> Result<()> {
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(error) => return Err(error.into()),
         }
     }

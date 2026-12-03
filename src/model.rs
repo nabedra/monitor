@@ -156,9 +156,10 @@ pub fn build(settings: &Settings, labels: &BTreeMap<String, String>) -> Result<V
                 )
                 .into());
             }
-            let default_group = collectors
-                .iter()
-                .all(|collector| default_host_table(collector) && collector.table.is_none());
+            let default_group = logical.strip_prefix(&settings.raw.tables.prefix) == Some("host")
+                && collectors
+                    .iter()
+                    .all(|collector| default_host_table(collector));
             if grouped_host
                 && !default_group
                 && collectors

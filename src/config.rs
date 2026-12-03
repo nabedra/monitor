@@ -556,6 +556,19 @@ pub fn write(path: &Path, config: &Config, mode: u32) -> Result<()> {
     Ok(())
 }
 
+pub fn lock(path: &Path) -> Result<File> {
+    let path = path.with_extension("nabedra-lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub fn valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= 64

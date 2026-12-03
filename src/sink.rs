@@ -145,9 +145,7 @@ impl Sink {
             Ok(_) => return Err("Nabedra did not confirm the entire batch".into()),
             Err(error)
                 if error.duplicate_key()
-                    && verify_rows(client, prepared.table_id, &entry.table, &rows, entry.rows)? =>
-            {
-                ()
+                    && verify_rows(client, prepared.table_id, &entry.table, &rows, entry.rows)? => {
             }
             Err(error) if first_attempt && error.rejected(400, "validation_error") => {
                 self.spool.finish(false)?;

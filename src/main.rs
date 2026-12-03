@@ -679,11 +679,11 @@ fn change(path: &Path, edit: impl FnOnce(&mut Config) -> CliResult<()>) -> CliRe
     save(path, compile(raw, path)?)
 }
 
-fn config_lock(path: &Path) -> CliResult<Option<fs::File>> {
+fn config_lock(path: &Path) -> CliResult<fs::File> {
     if path == Path::new(MANAGED_CONFIG) {
-        Ok(Some(service::config_lock()?))
+        Ok(service::config_lock()?)
     } else {
-        Ok(None)
+        Ok(config::lock(path)?)
     }
 }
 
@@ -718,9 +718,7 @@ fn estimates(compiled: &Compiled) -> BTreeMap<String, u64> {
             .iter()
             .find(|collector| &collector.name == source)
             .expect("validated collector");
-        let entities = if plan.grouped_host || model::host_row(selection) {
-            1
-        } else if source == "exec" {
+        let entities = if plan.grouped_host || model::host_row(selection) || source == "exec" {
             1
         } else if source == "check" {
             selection
