@@ -36,18 +36,32 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y binutils musl-tools
           rustup target add "${{ matrix.target }}"
       - env:
           CC: musl-gcc
         run: cargo build --release --locked --target "${{ matrix.target }}"
       - name: Stage and verify artifacts
         run: |
+          set -euo pipefail
+          export LC_ALL=C
           mkdir -p "deploy/dist/${{ matrix.arch }}"
           cp "target/${{ matrix.target }}/release/nabedra-monitor" "deploy/dist/${{ matrix.arch }}/nabedra-monitor"
           cd "deploy/dist/${{ matrix.arch }}"
           ./nabedra-monitor --version
-          file nabedra-monitor | grep -Eq 'static[- ](pie )?linked'
+          if ! program_headers=$(readelf --wide --file-header --program-headers nabedra-monitor 2>&1) ||
+             ! dynamic_tags=$(readelf --wide --dynamic nabedra-monitor 2>&1) ||
+             grep -q '^readelf:' <<< "$program_headers"$'\n'"$dynamic_tags"; then
+            printf '%s\n' "$program_headers" "${dynamic_tags:-}" >&2
+            exit 1
+          fi
+          grep -q '^ELF Header:$' <<< "$program_headers"
+          grep -q '^Program Headers:$' <<< "$program_headers"
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<< "$program_headers" ||
+             grep -Fq '(NEEDED)' <<< "$dynamic_tags"; then
+            echo "nabedra-monitor requires a dynamic loader or shared library" >&2
+            exit 1
+          fi
           sha256sum nabedra-monitor > SHA256SUMS
       - run: |
           docker build --tag monitor-package -f deploy/Dockerfile deploy
