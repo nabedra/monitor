@@ -2,14 +2,21 @@
 
 Nabedra Monitor collects Linux host, container and application metrics and writes them directly to Nabedra OLAP. It uses one binary, one JSON config file and a local disk spool.
 
+Nabedra Monitor is available under the [MIT License](LICENSE).
+
 ## Build and run
 
-The crate has its own pinned Rust toolchain. Build on Linux with `cargo build --locked` or install from this checkout with `cargo install --path . --locked`.
-
-The [example config](deploy/config.example.json) targets a native standalone OLAP server on `http://127.0.0.1:8000`. Export `NABEDRA_TOKEN` with the server's data token. To read the token from a file, replace the `target.token` field with `"token_file": "/path/to/token"` inside `target`. Relative target file paths are resolved next to the config file.
+On Linux with Rust 1.94.1 or newer, install from GitHub once the monitor source is on `main`.
 
 ```sh
-cp deploy/config.example.json config.json
+cargo install --locked --git https://github.com/nabedra/monitor
+```
+
+For a local checkout, `cargo build --locked` builds the binary and `cargo install --path . --locked` installs it using the checkout's pinned Rust toolchain.
+
+Save the example configuration as `config.json`. It targets a native standalone OLAP server on `http://127.0.0.1:8000`. Export `NABEDRA_TOKEN` with the server's data token. To read the token from a file, replace the `target.token` field with `"token_file": "/path/to/token"` inside `target`. Relative target file paths are resolved next to the config file. [Example config](deploy/config.example.json)
+
+```sh
 nabedra-monitor config validate config.json
 nabedra-monitor --config config.json doctor
 nabedra-monitor --config config.json test
