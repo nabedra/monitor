@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -13,6 +14,10 @@ import time
 from boot_inputs import INPUTS, IMAGES, digest
 from fixture import RUSTFS_IMAGE, port, ready, stop
 from monitor import API, require, write
+
+
+BOOT_TIMEOUT = 240
+BOOT_PROBE_TIMEOUT = 8
 
 
 def run(command, **kwargs):
@@ -116,12 +121,13 @@ class Guest:
               final_virtual_bytes=max(original_size, 12 * 1024**3), policy="grow only; preserve larger vendor disks"))
         self.ssh = ["ssh", "-i", str(self.key), "-p", str(self.ssh_port), "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
             "-o", f"UserKnownHostsFile={runtime / 'known_hosts'}"]
         self.destination = "codex@127.0.0.1"
 
-    def command(self, command, *, check=True, data=None):
+    def command(self, command, *, check=True, data=None, timeout=45):
         return subprocess.run([*self.ssh, self.destination, command], input=data, capture_output=True,
-                              text=True, timeout=45, check=check)
+                              text=True, timeout=timeout, check=check)
 
     def start(self):
         log = (self.out / "qemu.log").open("wb")
@@ -135,20 +141,37 @@ class Guest:
         return self.await_boot()
 
     def await_boot(self, previous=None):
-        deadline = time.monotonic() + 240
-        while time.monotonic() < deadline:
-            require(self.process.poll() is None, "QEMU exited; inspect qemu.log and serial.log")
-            result = self.command("cat /proc/sys/kernel/random/boot_id", check=False)
-            boot_id = result.stdout.strip()
-            if result.returncode == 0 and boot_id and boot_id != previous:
-                return boot_id
-            time.sleep(2)
-        raise AssertionError("guest did not reach SSH with a new boot ID")
+        started = time.monotonic()
+        deadline = started + BOOT_TIMEOUT
+        with (self.out / "boot-ssh.log").open("a") as log:
+            log.write(f"Waiting for SSH after boot ID {previous or '(initial boot)'}\n")
+            while (remaining := deadline - time.monotonic()) > 0:
+                require(self.process.poll() is None, "QEMU exited; inspect qemu.log and serial.log")
+                try:
+                    result = self.command("cat /proc/sys/kernel/random/boot_id", check=False,
+                                          timeout=min(BOOT_PROBE_TIMEOUT, remaining))
+                except subprocess.TimeoutExpired:
+                    # The forwarded TCP connection can stall as the guest reboots.
+                    detail = "SSH boot ID probe timed out"
+                else:
+                    if result.returncode == 0:
+                        boot_id = result.stdout.strip()
+                        require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id),
+                                f"invalid kernel boot ID: {boot_id!r}")
+                        log.write(f"{time.monotonic() - started:.1f}s SSH boot ID {boot_id}\n")
+                        if boot_id != previous:
+                            return boot_id
+                        detail = "previous boot still responding"
+                    else:
+                        detail = f"SSH exit {result.returncode}: {result.stderr.strip()}"
+                log.write(f"{time.monotonic() - started:.1f}s {detail}\n")
+                time.sleep(max(0, min(2, deadline - time.monotonic())))
+        raise AssertionError("guest did not reach SSH with a new boot ID; inspect boot-ssh.log and serial.log")
 
     def connect_database(self, host_port):
         if self.tunnel is not None:
             stop(self.tunnel)
-        self.tunnel = subprocess.Popen([*self.ssh, "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=5",
+        self.tunnel = subprocess.Popen([*self.ssh, "-o", "ExitOnForwardFailure=yes",
             "-N", "-R", f"127.0.0.1:18592:127.0.0.1:{host_port}", self.destination],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1)
@@ -158,24 +181,36 @@ class Guest:
         if self.tunnel is not None:
             stop(self.tunnel)
             self.tunnel = None
-        result = self.command("sudo systemctl reboot", check=False)
-        require(result.returncode in (0, 255), f"reboot failed: {result.stderr}")
+        try:
+            result = self.command("sudo systemctl --no-block reboot", check=False, timeout=BOOT_PROBE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # The request may have reached systemd before the SSH session stalled.
+            with (self.out / "boot-ssh.log").open("a") as log:
+                log.write("SSH reboot request timed out; waiting for a changed boot ID\n")
+        else:
+            require(result.returncode in (0, 255), f"reboot failed: {result.stderr}")
         return self.await_boot(old)
 
     def close(self):
-        if self.process is not None and self.process.poll() is None:
-            result = self.command("sudo journalctl -u nabedra-monitor.service --no-pager -n 150", check=False)
-            (self.out / "service-journal.log").write_text(result.stdout + result.stderr)
-        if self.tunnel is not None:
-            stop(self.tunnel)
-        if self.process is not None:
-            stop(self.process)
+        with contextlib.ExitStack() as cleanup:
+            if self.process is not None:
+                cleanup.callback(stop, self.process)
+            if self.tunnel is not None:
+                cleanup.callback(stop, self.tunnel)
+            if self.process is not None and self.process.poll() is None:
+                try:
+                    result = self.command("sudo journalctl -u nabedra-monitor.service --no-pager -n 150",
+                                          check=False, timeout=BOOT_PROBE_TIMEOUT)
+                    journal = result.stdout + result.stderr
+                except subprocess.TimeoutExpired:
+                    journal = "SSH timed out while collecting the service journal\n"
+                (self.out / "service-journal.log").write_text(journal)
 
 
 def qualify(guest, api, monitor, host_port, ca, token, report, out):
     cli = "sudo /home/codex/nabedra-monitor"
-    def execute(command):
-        result = guest.command(command, check=False)
+    def execute(command, *, timeout=45):
+        result = guest.command(command, check=False, timeout=timeout)
         with (out / "commands.log").open("a") as log:
             log.write(f"$ {command}\n{result.stdout}{result.stderr}\n")
         result.check_returncode()
@@ -195,7 +230,7 @@ def qualify(guest, api, monitor, host_port, ca, token, report, out):
         return sum(int(api.query(table["id"], count=True)) for table in tables)
     boot0 = guest.start()
     report["boot_ids"] = [boot0]
-    execute("sudo cloud-init status --wait")
+    execute("sudo cloud-init status --wait", timeout=120)
     report["os_release"] = execute("cat /etc/os-release")
     report["kernel"] = execute("uname -a")
     report["systemd"] = execute("systemctl --version")
@@ -220,6 +255,7 @@ def qualify(guest, api, monitor, host_port, ca, token, report, out):
     require(execute("systemctl is-enabled nabedra-monitor.service") == "enabled", "install not enabled")
     report["initial"] = initial
     report["stored_before_reboot"] = stored()
+    require(report["stored_before_reboot"] >= initial["rows_sent"], "initial delivery missing from OLAP")
     write(out / "report.json", report)
     boot1 = guest.reboot(boot0)
     report["boot_ids"].append(boot1)
@@ -244,21 +280,26 @@ def qualify(guest, api, monitor, host_port, ca, token, report, out):
             "stop did not persist across reboot")
     require(guest.command("systemctl is-active --quiet nabedra-monitor.service", check=False).returncode == 3,
             "stopped service became active after reboot")
-    require(not status()["running"], "stopped reboot has a daemon")
+    report["after_disabled_reboot"] = status()
+    require(report["after_disabled_reboot"] == stopped, "stopped reboot changed the saved status")
     guest.connect_database(host_port)
     time.sleep(3)
-    require(stored() == stopped["rows_sent"], "stopped reboot wrote additional rows")
+    report["stored_while_disabled"] = stored()
+    require(report["stored_while_disabled"] == stopped["rows_sent"], "stopped reboot changed stored rows")
     execute(cli + " start")
     restarted = await_rows(stopped["rows_sent"] + 1)
     require(execute("systemctl is-enabled nabedra-monitor.service") == "enabled", "start did not enable boot")
     report["after_start"] = restarted
+    report["stored_after_start"] = stored()
+    require(report["stored_after_start"] >= restarted["rows_sent"], "delivery after start missing from OLAP")
     execute(cli + " uninstall --purge")
-    execute("sudo sh -c 'test ! -e /etc/nabedra-monitor && test ! -e /var/lib/nabedra-monitor && "
-            "test ! -e /var/lib/private/nabedra-monitor && test ! -e /usr/local/lib/nabedra-monitor && "
-            "test ! -e /etc/systemd/system/nabedra-monitor.service && "
-            "test ! -e /etc/systemd/system/nabedra-monitor.service.d'")
-    require(guest.command("systemctl is-active --quiet nabedra-monitor.service", check=False).returncode != 0,
-            "purge left service active")
+    execute("sudo sh -c 'for path in /etc/nabedra-monitor /var/lib/nabedra-monitor "
+            "/var/lib/private/nabedra-monitor /usr/local/lib/nabedra-monitor "
+            "/etc/systemd/system/nabedra-monitor.service /etc/systemd/system/nabedra-monitor.service.d "
+            "/etc/systemd/system/multi-user.target.wants/nabedra-monitor.service; do "
+            "test ! -e \"$path\" && test ! -L \"$path\" || exit 1; done'")
+    require(execute("systemctl show -p LoadState --value nabedra-monitor.service") == "not-found",
+            "purge left a loadable service")
     report.update(result="pass", purge="all managed service/config/credential/state paths absent",
                   oracle="three real kernel boot IDs; enabled restart delivers more OLAP rows; disabled restart does not")
 
