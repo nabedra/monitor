@@ -9,14 +9,79 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const DISK: u64 = 64 * 1024 * 1024;
 const SHARD: &str = "mon_cpu_20261203";
+
+#[test]
+fn a_killed_sender_replays_a_committed_batch() {
+    const CHILD_ROOT: &str = "MONITOR_TEST_CHILD_ROOT";
+    const CHILD_URL: &str = "MONITOR_TEST_CHILD_URL";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let mut queue = Sink::open(&root, DISK).unwrap();
+        queue.enqueue(batch(&["survives"])).unwrap();
+        let mut client = client(std::env::var(CHILD_URL).unwrap());
+        assert!(queue.flush_step(&mut client).is_err());
+        fs::write(root.join("reply_lost"), []).unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    let server = Server::start();
+    server.state.lock().unwrap().fault = Some(Fault::Disconnect);
+    let root = Temp::new();
+    let mut child = SenderProcess(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_killed_sender_replays_a_committed_batch"])
+            .env(CHILD_ROOT, root.path())
+            .env(CHILD_URL, format!("http://{}", server.address))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !root.path().join("reply_lost").exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "sender exited before the fault"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "sender did not observe the fault"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+
+    let mut resumed = Sink::open(root.path(), DISK).unwrap();
+    assert_eq!(resumed.stats().buffered_rows, 1);
+    resumed.flush(&mut server.client()).unwrap();
+    assert_eq!(resumed.stats().rows_sent, 1);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.writes.len(), 2);
+    assert_eq!(state.writes[0], state.writes[1]);
+    assert_eq!(state.by_name(SHARD).rows.len(), 1);
+}
+
+struct SenderProcess(Child);
+
+impl Drop for SenderProcess {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
 
 #[test]
 fn restart_replays_the_same_body_after_an_untrustworthy_reply() {
@@ -330,14 +395,18 @@ impl Server {
     }
 
     fn client(&self) -> Client {
-        Client::new(&TargetConfig {
-            url: format!("http://{}", self.address),
-            database: Some("monitor-test".into()),
-            token: "fixture".into(),
-            ca_file: None,
-        })
-        .unwrap()
+        client(format!("http://{}", self.address))
     }
+}
+
+fn client(url: String) -> Client {
+    Client::new(&TargetConfig {
+        url,
+        database: Some("monitor-test".into()),
+        token: "fixture".into(),
+        ca_file: None,
+    })
+    .unwrap()
 }
 
 impl Drop for Server {
