@@ -35,8 +35,9 @@ jobs:
           diff -u "$fixture" "$RUNNER_TEMP/pinned-vectors.json"
 
           release="$RUNNER_TEMP/database-release.json"
-          status=$(curl --silent --show-error --retry 3 --output "$release" \
-            --write-out '%{http_code}' "https://api.github.com/repos/$repo/releases/latest")
+          status=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+            curl --silent --show-error --retry 3 --header @- --output "$release" \
+              --write-out '%{http_code}' "https://api.github.com/repos/$repo/releases/latest")
           case "$status" in
             404) echo "The database repository has no latest GitHub release."; exit 0 ;;
             200) ;;
