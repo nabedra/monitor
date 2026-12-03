@@ -1,0 +1,61 @@
+# One-time qualification of abd7421, not an evergreen test against expiring artifacts.
+name: abd7421 Linux VM reboot qualification
+
+on:
+  push:
+    branches: [nabedra/linux-boot-qualification]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: boot-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [ubuntu, amazon]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install VM tools (no product builds)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils openssh-client openssl
+          python3 -m pip install 'boto3==1.42.8'
+      - name: Require actual KVM access
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Verify binary provenance and official guest checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 bench/boot_inputs.py --guest '${{ matrix.guest }}' --out "$RUNNER_TEMP/boot-inputs"
+      - name: Install, reboot, stopped reboot, start and purge in the guest
+        run: |
+          python3 bench/boot.py --guest '${{ matrix.guest }}' \
+            --inputs "$RUNNER_TEMP/boot-inputs" --out "evidence/${{ matrix.guest }}"
+      - name: Retain provenance even if setup or boot failed
+        if: always()
+        run: |
+          mkdir -p 'evidence/${{ matrix.guest }}'
+          if test -f "$RUNNER_TEMP/boot-inputs/inputs.json"; then
+            cp "$RUNNER_TEMP/boot-inputs/inputs.json" 'evidence/${{ matrix.guest }}/inputs.json'
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: boot-${{ matrix.guest }}-evidence
+          path: |
+            evidence/**/*.json
+            evidence/**/*.log
+            evidence/**/*.txt
+          if-no-files-found: warn
+          retention-days: 14
