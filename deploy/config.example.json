@@ -1,7 +1,6 @@
 {
   "target": {
-    "url": "https://example.db.nabedra.com",
-    "database": "ops",
+    "url": "http://127.0.0.1:8000",
     "token": "${NABEDRA_TOKEN}"
   },
   "preset": "standard",
