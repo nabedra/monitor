@@ -1,0 +1,56 @@
+name: Database wire contract
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "19 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Compare with the pinned snapshot and latest database release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=nabedra/database
+          source=orm/contract/olap/vectors.json
+          fixture=tests/contract/olap-vectors.json
+          snapshot=$(jq -er .vectors_commit tests/contract/source.json)
+
+          fetch_vectors() {
+            gh api --method GET "repos/$repo/contents/$source" \
+              -f "ref=$1" -H "Accept: application/vnd.github.raw+json"
+          }
+
+          fetch_vectors "$snapshot" > "$RUNNER_TEMP/pinned-vectors.json"
+          diff -u "$fixture" "$RUNNER_TEMP/pinned-vectors.json"
+
+          release="$RUNNER_TEMP/database-release.json"
+          status=$(curl --silent --show-error --retry 3 --output "$release" \
+            --write-out '%{http_code}' "https://api.github.com/repos/$repo/releases/latest")
+          case "$status" in
+            404) echo "The database repository has no latest GitHub release."; exit 0 ;;
+            200) ;;
+            *) echo "Could not look up the latest database release (HTTP $status)." >&2; exit 1 ;;
+          esac
+
+          tag=$(jq -er .tag_name "$release")
+          tag_uri=$(jq -er '.tag_name | @uri' "$release")
+          relation=$(gh api "repos/$repo/compare/$snapshot...$tag_uri" --jq .status)
+          if [[ "$relation" == behind ]]; then
+            echo "Database release $tag predates the vector snapshot."
+            exit 0
+          fi
+
+          echo "Comparing with database release $tag."
+          fetch_vectors "$tag" > "$RUNNER_TEMP/release-vectors.json"
+          diff -u "$fixture" "$RUNNER_TEMP/release-vectors.json"
