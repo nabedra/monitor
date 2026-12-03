@@ -106,7 +106,14 @@ class Guest:
         (runtime / "meta-data").write_text("instance-id: monitor-boot-test\nlocal-hostname: monitor-boot\n")
         run(["cloud-localds", str(runtime / "seed.iso"), str(runtime / "user-data"), str(runtime / "meta-data")])
         run(["qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", str(image), str(runtime / "guest.qcow2")])
-        run(["qemu-img", "resize", str(runtime / "guest.qcow2"), "12G"])
+        disk = runtime / "guest.qcow2"
+        original_size = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", str(disk)]))["virtual-size"]
+        # Official images may already expose a larger virtual disk (AL2023 does).
+        # Enlarge small disks; never implicitly shrink a vendor filesystem.
+        if original_size < 12 * 1024**3:
+            run(["qemu-img", "resize", str(disk), "12G"])
+        write(out / "guest-disk.json", dict(original_virtual_bytes=original_size,
+              final_virtual_bytes=max(original_size, 12 * 1024**3), policy="grow only; preserve larger vendor disks"))
         self.ssh = ["ssh", "-i", str(self.key), "-p", str(self.ssh_port), "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"UserKnownHostsFile={runtime / 'known_hosts'}"]
