@@ -23,6 +23,7 @@ env:
   RUST_TOOLCHAIN: 1.94.1
   CARGO_BUILD_JOBS: 2
   CARGO_INCREMENTAL: 0
+  MONITOR_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   build:
@@ -30,6 +31,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
       - run: |
           rustup toolchain install 1.94.1 --profile minimal --target x86_64-unknown-linux-musl
           rustup override set 1.94.1
@@ -65,6 +68,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: acceptance-binaries
@@ -90,6 +95,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: acceptance-binaries
@@ -122,6 +129,8 @@ jobs:
             seconds: 3600
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.MONITOR_REVISION }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: acceptance-binaries
