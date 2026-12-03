@@ -1,0 +1,44 @@
+# Merge this spec into a Pod template with your application container.
+spec:
+  securityContext:
+    fsGroup: 65532
+  containers:
+    - name: nabedra-monitor
+      image: ghcr.io/nabedra/monitor:0.1.0
+      args: ["run", "--config", "/config/config.json"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+      env:
+        - name: NABEDRA_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: nabedra-monitor
+              key: token
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+      resources:
+        requests:
+          cpu: 50m
+          memory: 32Mi
+        limits:
+          cpu: 50m
+          memory: 64Mi
+      volumeMounts:
+        - name: monitor-config
+          mountPath: /config
+          readOnly: true
+        - name: monitor-state
+          mountPath: /var/lib/nabedra-monitor
+  volumes:
+    - name: monitor-config
+      configMap:
+        name: nabedra-monitor
+    - name: monitor-state
+      persistentVolumeClaim:
+        claimName: nabedra-monitor
