@@ -1,0 +1,9 @@
+cpu  100 0 50 850 20 10 5 0 0 0
+cpu0 50 0 25 425 10 5 3 0 0 0
+cpu1 50 0 25 425 10 5 2 0 0 0
+intr 20
+ctxt 100
+btime 1760000000
+processes 28
+procs_running 2
+procs_blocked 1
