@@ -3,8 +3,9 @@ set -eu
 
 # Provision the release binary and AWS CLI before this fragment.
 binary=/usr/local/bin/nabedra-monitor
-config=$(mktemp)
-trap 'rm -f -- "$config"' EXIT
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+config="$dir/monitor.json"
 cat > "$config" <<'JSON'
 {
   "target": {
@@ -16,4 +17,4 @@ cat > "$config" <<'JSON'
 }
 JSON
 NABEDRA_TOKEN="$(aws ssm get-parameter --name /ops/nabedra-token --with-decryption --query Parameter.Value --output text)" \
-  "$binary" install "$config"
+  "$binary" init "$config"

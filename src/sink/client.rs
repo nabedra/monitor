@@ -1,7 +1,16 @@
 use crate::{Result, config::TargetConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs::File, io::BufReader, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::BufReader,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use ureq::{
     Agent,
     tls::{Certificate, RootCerts, TlsConfig},
@@ -14,7 +23,18 @@ pub(super) const MAX_ROWS: usize = 10_000;
 
 #[derive(Debug)]
 pub(super) enum Error {
-    Remote { status: u16, error: RemoteError },
+    /// A reply to this request. `rejected` decisions are definitive.
+    Remote {
+        status: u16,
+        error: RemoteError,
+    },
+    /// An error reply that names no request: Nabedra refused the HTTP request before
+    /// reading it as an operation (a bad token, overload). Never a decision on the
+    /// operation, so the request stays buffered and is tried again.
+    Unattributed {
+        status: u16,
+        error: RemoteError,
+    },
     Uncertain(String),
 }
 
@@ -24,10 +44,43 @@ impl Error {
             if *status == expected_status && error.code == code && error.outcome == "not_applied")
     }
 
+    /// The server's message of a reply to this request, or "".
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Remote { error, .. } => &error.message,
+            _ => "",
+        }
+    }
+
+    pub(super) fn message_is(&self, status: u16, code: &str, message: &str) -> bool {
+        self.rejected(status, code)
+            && matches!(self, Self::Remote { error, .. } if error.message == message)
+    }
+
     pub(super) fn duplicate_key(&self) -> bool {
-        self.rejected(409, "conflict")
-            && matches!(self, Self::Remote { error, .. }
-                if matches!(error.message.as_str(), "duplicate primary key" | "primary key already exists"))
+        self.message_is(409, "conflict", "duplicate primary key")
+            || self.message_is(409, "conflict", "primary key already exists")
+    }
+
+    /// A definite refusal of this exact request: a reply that names this request ID,
+    /// says `not_applied`, and has a 4xx status that is not about the credentials (401,
+    /// 403) or about load (408, 429). Nabedra records such a reply as the request's
+    /// terminal decision and answers every later attempt with the same ID with the same
+    /// reply (`engine/identified.rs`: 400, 404, 409 and 413 decisions are stored and
+    /// replayed), so the ID can never succeed. Nothing of the request was applied, so its
+    /// rows may be sent again under a new ID.
+    pub(super) fn refused_for_good(&self) -> bool {
+        matches!(self, Self::Remote { status, error }
+            if error.outcome == "not_applied"
+                && (400..500).contains(status)
+                && !matches!(status, 401 | 403 | 408 | 429))
+    }
+
+    /// The target refused the credentials: HTTP 401, or 403 if a server or gateway
+    /// ever sends it, in Nabedra's error shape.
+    pub(super) fn token_rejected(&self) -> bool {
+        matches!(self, Self::Remote { status, .. } | Self::Unattributed { status, .. }
+            if matches!(status, 401 | 403))
     }
 }
 
@@ -38,15 +91,53 @@ impl std::fmt::Display for Error {
                 write!(
                     f,
                     "Nabedra HTTP {status} ({}, {})",
-                    error.code, error.outcome
-                )
+                    shown(&error.code),
+                    shown(&error.outcome)
+                )?;
+                if !error.message.is_empty() {
+                    write!(f, ": {}", shown(&error.message))?;
+                }
+                Ok(())
             }
+            Self::Unattributed { status: 401, error } if error.code == "unauthorized" => {
+                f.write_str("Nabedra rejected the token (HTTP 401 unauthorized)")
+            }
+            Self::Unattributed { status, error } => write!(
+                f,
+                "Nabedra refused the request before reading it: HTTP {status} ({}, {}): {}",
+                shown(&error.code),
+                shown(&error.outcome),
+                shown(&error.message)
+            ),
             Self::Uncertain(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// The longest piece of server-authored text an error repeats.
+const MAX_SHOWN: usize = 160;
+
+/// Server-authored text as it may appear in an error, the log and `status`: at most
+/// [`MAX_SHOWN`] characters, with control characters (line breaks, terminal escapes)
+/// replaced. Nabedra's messages are fixed phrases such as "operation schema changed
+/// after admission". The text comes only from the reply body, never from the request,
+/// whose token travels in a header the monitor never prints.
+fn shown(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().count() <= MAX_SHOWN && !text.chars().any(char::is_control) {
+        return text.into();
+    }
+    let mut out: String = text
+        .chars()
+        .take(MAX_SHOWN)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().count() > MAX_SHOWN {
+        out.push('…');
+    }
+    out.into()
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct RemoteError {
@@ -77,23 +168,15 @@ struct Failure {
     error: RemoteError,
 }
 
+/// A table descriptor. Fields added by newer servers, such as `column_ids`, are ignored.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Descriptor {
     pub id: Uuid,
     pub name: String,
     pub schema: BTreeMap<String, String>,
     pub key: String,
-    pub format: String,
     #[serde(default)]
-    pub nullable_columns: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct Create<'a> {
-    name: &'a str,
-    schema: &'a BTreeMap<String, String>,
-    key: &'static str,
-    format: &'static str,
+    pub nullable_columns: BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -102,20 +185,8 @@ struct ByName<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct ById {
-    pub table_id: Uuid,
-}
-
-#[derive(Serialize)]
-struct RowKey<'a> {
+struct ById {
     table_id: Uuid,
-    key: &'a str,
-}
-
-#[derive(Serialize)]
-struct RowValue<'a, T> {
-    table_id: Uuid,
-    row: &'a T,
 }
 
 pub struct Client {
@@ -125,11 +196,25 @@ pub struct Client {
     authorization: String,
     database: Option<String>,
     pub(super) identity: String,
+    /// Set when the monitor is asked to stop: a table ensure then gives up between
+    /// requests instead of finishing its reconcile rounds.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Client {
     pub fn destination_id(&self) -> &str {
         &self.identity
+    }
+
+    /// Give up table ensures as soon as `stop` is set.
+    pub fn interrupt_on(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = Some(stop);
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
     }
 
     pub fn new(target: &TargetConfig) -> Result<Self> {
@@ -188,6 +273,7 @@ impl Client {
             authorization: format!("Bearer {}", target.token),
             database: target.database.clone(),
             identity,
+            stop: None,
         })
     }
 
@@ -240,41 +326,36 @@ impl Client {
         }))
     }
 
-    /// Validate write permission without touching any monitor-owned data.
+    /// Validate write permission with a scratch table, without touching monitor tables.
     pub fn probe_write(&mut self) -> Result<Value> {
         let mut result = self.probe()?;
         let name = format!("_nabedra_monitor_probe_{}", Uuid::new_v4().simple());
-        let schema = [("id".to_owned(), "utf8".to_owned())].into_iter().collect();
-        let table = match self.table(&name, &schema) {
+        let schema: BTreeMap<String, String> =
+            [("id".to_owned(), "utf8".to_owned())].into_iter().collect();
+        let scratch = |table: &Descriptor| {
+            table.name == name && !table.id.is_nil() && table.schema == schema && table.key == "id"
+        };
+        let created = self.operation::<Descriptor>(
+            "table.create",
+            json!({"name": name, "schema": schema, "key": "id", "format": "parquet"}),
+        );
+        let table = match created {
             Ok(table) => table,
             Err(error) => {
                 if let Ok(Some(table)) = self.describe(&name)
-                    && super::registry::matches(&table, &name, &schema)
+                    && scratch(&table)
                 {
                     let _ = self.drop_table(table.id);
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
-        if !super::registry::matches(&table, &name, &schema) {
+        if !scratch(&table) {
             return Err("target returned a different table to the write probe".into());
         }
         self.drop_table(table.id)?;
         result["can_create_tables"] = Value::Bool(true);
         Ok(result)
-    }
-
-    pub fn tables(&mut self, prefix: &str) -> Result<Value> {
-        let name = format!("{prefix}tables");
-        let Some(table) = self.describe(&name)? else {
-            return Ok(json!([]));
-        };
-        if !super::registry::matches(&table, &name, &super::registry::schema()) {
-            return Err(format!("monitor registry {name} has a different schema").into());
-        }
-        Ok(serde_json::to_value(super::registry::list(
-            self, table.id,
-        )?)?)
     }
 
     pub(super) fn describe(&self, name: &str) -> Result<Option<Descriptor>> {
@@ -284,50 +365,7 @@ impl Client {
         }
     }
 
-    pub(super) fn table(
-        &self,
-        name: &str,
-        schema: &BTreeMap<String, String>,
-    ) -> Result<Descriptor> {
-        if let Some(descriptor) = self.describe(name)? {
-            return Ok(descriptor);
-        }
-        let payload = Create {
-            name,
-            schema,
-            key: "id",
-            format: "parquet",
-        };
-        match self.operation("table.create", payload) {
-            Ok(descriptor) => Ok(descriptor),
-            Err(error) if error.rejected(409, "conflict") => {
-                self.describe(name)?.ok_or_else(|| error.into())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(super) fn get(
-        &self,
-        table_id: Uuid,
-        key: &str,
-    ) -> std::result::Result<Option<Value>, Error> {
-        self.operation("table.get", RowKey { table_id, key })
-    }
-
-    pub(super) fn insert<T: Serialize>(
-        &self,
-        table_id: Uuid,
-        row: &T,
-    ) -> std::result::Result<(), Error> {
-        self.operation("table.insert", RowValue { table_id, row })
-    }
-
-    pub(super) fn delete(&self, table_id: Uuid, key: &str) -> std::result::Result<bool, Error> {
-        self.operation("table.delete", RowKey { table_id, key })
-    }
-
-    pub(super) fn drop_table(&self, table_id: Uuid) -> std::result::Result<(), Error> {
+    fn drop_table(&self, table_id: Uuid) -> std::result::Result<(), Error> {
         match self.operation("table.drop", ById { table_id }) {
             Err(error) if error.rejected(404, "not_found") => Ok(()),
             result => result,
@@ -385,12 +423,30 @@ impl Client {
             .map_err(|_| invalid())?;
         if status != 200 {
             let failure: Failure = serde_json::from_slice(&body).map_err(|_| invalid())?;
-            if failure.request_id != Some(request_id) {
-                return Err(invalid());
-            }
-            return Err(Error::Remote {
-                status,
-                error: failure.error,
+            return Err(match failure.request_id {
+                Some(id) if id == request_id => Error::Remote {
+                    status,
+                    error: failure.error,
+                },
+                Some(_) => return Err(invalid()),
+                // Nabedra refuses a body over 8 MiB while reading it, before it knows the
+                // request id. That refusal is definitive: nothing of the request was read,
+                // so it is handled like any other 413 (split, or reject a single row).
+                // The monitor checks the size first, so this needs a proxy that grows the
+                // body or a server with a smaller limit.
+                None if status == 413
+                    && failure.error.code == "limit_exceeded"
+                    && failure.error.outcome == "not_applied" =>
+                {
+                    Error::Remote {
+                        status,
+                        error: failure.error,
+                    }
+                }
+                None => Error::Unattributed {
+                    status,
+                    error: failure.error,
+                },
             });
         }
         let success: Success = serde_json::from_slice(&body).map_err(|_| invalid())?;

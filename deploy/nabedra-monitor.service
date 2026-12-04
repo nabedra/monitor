@@ -5,10 +5,13 @@ After=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/usr/local/lib/nabedra-monitor/nabedra-monitor run --config /etc/nabedra-monitor/config.json
+ExecStart=/usr/local/lib/nabedra-monitor/nabedra-monitor run --config /etc/nabedra-monitor/monitor.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2s
+# 78 is daemon::HALT_EXIT: the target kept rejecting the token or refusing a table.
+# Restarting cannot fix that, so the unit stays failed until "nabedra-monitor start".
+RestartPreventExitStatus=78
 DynamicUser=yes
 StateDirectory=nabedra-monitor
 StateDirectoryMode=0700

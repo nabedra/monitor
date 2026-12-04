@@ -1,6 +1,8 @@
 use crate::daemon::{self, Compiled};
 use nabedra_monitor::Result;
-use nabedra_monitor::config::{self, CredentialBundle, MANAGED_CONFIG, MANAGED_TOKEN, STATE_DIR};
+use nabedra_monitor::config::{
+    self, CredentialBundle, MANAGED_CONFIG, MANAGED_TOKEN, STATE_DIR, Settings,
+};
 use nabedra_monitor::sink::Client;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -25,7 +27,7 @@ const PROCESS_CAPS: &[u8] = b"[Service]\nCapabilityBoundingSet=CAP_SYS_PTRACE CA
 
 pub fn assert_available() -> Result<()> {
     if !Path::new("/run/systemd/system").is_dir() {
-        return Err("systemd is required for install and service commands. Use nabedra-monitor run --config FILE".into());
+        return Err("systemd is required for init and service commands. Use nabedra-monitor run --config FILE".into());
     }
     if unsafe { libc::geteuid() } != 0 {
         return Err("this service command requires root".into());
@@ -37,7 +39,7 @@ pub fn installed() -> bool {
     Path::new(UNIT_PATH).is_file()
 }
 
-pub fn install(compiled: Compiled) -> Result<()> {
+pub fn init(compiled: Compiled) -> Result<()> {
     assert_available()?;
     let _lock = config_lock()?;
     if installed() {
@@ -46,9 +48,13 @@ pub fn install(compiled: Compiled) -> Result<()> {
         );
     }
 
-    let mut client = Client::new(&compiled.settings.target)?;
+    let mut client = Client::new(&compiled.target)?;
     client.probe_write()?;
     println!("Connected with a writable data token");
+    for spec in compiled.specs() {
+        client.ensure_table(&spec)?;
+        println!("Table     {} is ready", spec.name);
+    }
 
     // Install a root-owned copy that DynamicUser can execute when invoked via cargo install.
     fs::create_dir_all(BIN_DIR)?;
@@ -83,7 +89,7 @@ pub fn install(compiled: Compiled) -> Result<()> {
             break;
         }
         if started.elapsed() >= Duration::from_secs(3) {
-            println!("Initial rows will be sent on the configured flush cadence");
+            println!("The first rows are sent at the first tick of the configured interval");
             break;
         }
         if !active() {
@@ -117,6 +123,10 @@ pub fn config_lock() -> Result<File> {
 
 pub fn apply(compiled: Compiled) -> Result<()> {
     let caps_changed = store(compiled)?;
+    reload(caps_changed)
+}
+
+fn reload(caps_changed: bool) -> Result<()> {
     if installed() {
         if caps_changed {
             systemctl(&["daemon-reload"])?;
@@ -133,13 +143,12 @@ pub fn apply(compiled: Compiled) -> Result<()> {
 }
 
 fn store(compiled: Compiled) -> Result<bool> {
-    let target = compiled.settings.target;
-    let mut raw = compiled.settings.raw;
     let process = compiled
         .settings
-        .collectors
-        .iter()
-        .any(|source| source.enabled && source.name == "process");
+        .category("process")
+        .is_some_and(|category| category.enabled);
+    let target = compiled.target;
+    let mut raw = compiled.settings.raw;
     let previous_id = config::load(Path::new(MANAGED_CONFIG))
         .ok()
         .and_then(|current| current.target.credential_id);
@@ -179,6 +188,7 @@ fn store(compiled: Compiled) -> Result<bool> {
     };
     raw.target.ca_file = ca.as_ref().map(|(path, _)| path.clone());
     let config_bytes = config::encode(&raw)?;
+    let process_changed = process != Path::new(PROCESS_DROP).exists();
 
     if changed || !Path::new(MANAGED_TOKEN).exists() {
         let data = serde_json::to_vec(&credentials)?;
@@ -199,17 +209,44 @@ fn store(compiled: Compiled) -> Result<bool> {
     {
         config::atomic_write(&path, &bytes, 0o644)?;
     }
-    let caps_changed = process != Path::new(PROCESS_DROP).exists();
-    if caps_changed {
-        if process {
-            fs::create_dir_all(UNIT_DROPS)?;
-            config::atomic_write(Path::new(PROCESS_DROP), PROCESS_CAPS, 0o644)?;
-        } else {
-            remove(Path::new(PROCESS_DROP))?;
-        }
+    if process_changed {
+        set_process_caps(process)?;
     }
     config::atomic_write(Path::new(MANAGED_CONFIG), &config_bytes, 0o644)?;
-    Ok(caps_changed)
+    Ok(process_changed)
+}
+
+fn set_process_caps(process: bool) -> Result<()> {
+    if process {
+        fs::create_dir_all(UNIT_DROPS)?;
+        Ok(config::atomic_write(
+            Path::new(PROCESS_DROP),
+            PROCESS_CAPS,
+            0o644,
+        )?)
+    } else {
+        remove(Path::new(PROCESS_DROP))
+    }
+}
+
+/// Write an edited managed config whose token could not be read. The target, the
+/// stored credential and the CA copy are kept exactly as they are.
+pub fn apply_settings(settings: &Settings) -> Result<()> {
+    let process = settings
+        .category("process")
+        .is_some_and(|category| category.enabled);
+    let config_bytes = config::encode(&settings.raw)?;
+    let caps_changed = process != Path::new(PROCESS_DROP).exists();
+    if caps_changed {
+        set_process_caps(process)?;
+    }
+    config::atomic_write(Path::new(MANAGED_CONFIG), &config_bytes, 0o644)?;
+    reload(caps_changed)
+}
+
+/// Whether `uninstall` without `--purge` left a config behind for a later `init`.
+pub fn preserved_config() -> bool {
+    !installed() && Path::new(MANAGED_CONFIG).exists()
 }
 
 pub fn stop() -> Result<()> {
@@ -219,13 +256,26 @@ pub fn stop() -> Result<()> {
 
 pub fn start() -> Result<()> {
     require_install()?;
+    // After the daemon stopped itself (exit status 78, which the unit does not restart)
+    // the unit is failed until the operator starts it again here.
+    reset_failed()?;
     systemctl(&["enable", "--now", SERVICE])
 }
 
 pub fn uninstall(purge: bool) -> Result<()> {
+    assert_available()?;
+    if !installed() && purge {
+        // A previous uninstall kept the config, credentials and state: remove them now.
+        let _lock = config_lock()?;
+        purge_data()?;
+        println!("Removed the configuration, credentials and state of {SERVICE}");
+        return Ok(());
+    }
     require_install()?;
     let _lock = config_lock()?;
     stop()?;
+    // Otherwise a removed unit that had failed stays listed by "systemctl --failed".
+    reset_failed()?;
     remove(Path::new(UNIT_PATH))?;
     remove(Path::new(PROCESS_DROP))?;
     remove(Path::new(BIN_PATH))?;
@@ -242,11 +292,16 @@ pub fn uninstall(purge: bool) -> Result<()> {
     }
     systemctl(&["daemon-reload"])?;
     if purge {
-        for directory in [CONFIG_DIR, "/var/lib/private/nabedra-monitor", STATE_DIR] {
-            remove_tree(Path::new(directory))?;
-        }
+        purge_data()?;
     }
     println!("Removed {SERVICE}");
+    Ok(())
+}
+
+fn purge_data() -> Result<()> {
+    for directory in [CONFIG_DIR, "/var/lib/private/nabedra-monitor", STATE_DIR] {
+        remove_tree(Path::new(directory))?;
+    }
     Ok(())
 }
 
@@ -281,6 +336,18 @@ fn active() -> bool {
         .args(["is-active", "--quiet", SERVICE])
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Clear the unit's failed state and its start rate limit, if it is failed.
+fn reset_failed() -> Result<()> {
+    let failed = Command::new("systemctl")
+        .args(["is-failed", "--quiet", SERVICE])
+        .status()
+        .is_ok_and(|status| status.success());
+    if failed {
+        systemctl(&["reset-failed", SERVICE])?;
+    }
+    Ok(())
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {

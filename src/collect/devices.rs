@@ -98,23 +98,37 @@ pub(super) fn disk(root: &Path, rates: &mut Rates, filter: &Filter) -> Sample {
                 busy,
             ],
         );
+        // With no request completed in the interval, nothing waited: await is 0.
+        let await_ms = match (read_time, write_time, reads, writes) {
+            (Some(read_time), Some(write_time), Some(reads), Some(writes)) => Some(divide(
+                (read_time as f64) + (write_time as f64),
+                (reads as f64) + (writes as f64),
+            )),
+            _ => None,
+        };
         let mut row = row([
             ("device", device.into()),
-            ("reads_s", rates.per_sec(reads).into()),
-            ("writes_s", rates.per_sec(writes).into()),
+            ("reads_s", known(rates.per_sec(reads))),
+            ("writes_s", known(rates.per_sec(writes))),
             // Linux diskstats always counts 512-byte sectors.
-            ("read_bps", (rates.per_sec(sectors_read) * 512.0).into()),
-            ("write_bps", (rates.per_sec(sectors_written) * 512.0).into()),
             (
-                "await_ms",
-                divide(
-                    (read_time as f64) + (write_time as f64),
-                    (reads as f64) + (writes as f64),
-                )
-                .into(),
+                "read_bps",
+                known(rates.per_sec(sectors_read).map(|sectors| sectors * 512.0)),
             ),
-            ("util_pct", pct(rates.per_sec(busy), 1_000.0).into()),
-            ("queue_depth", integer(inflight.unwrap_or_default())),
+            (
+                "write_bps",
+                known(
+                    rates
+                        .per_sec(sectors_written)
+                        .map(|sectors| sectors * 512.0),
+                ),
+            ),
+            ("await_ms", known(await_ms)),
+            (
+                "util_pct",
+                known(rates.per_sec(busy).map(|busy| pct(busy, 1_000.0))),
+            ),
+            ("queue_depth", count(inflight)),
         ]);
         entity(&mut row, device);
         rows.push(row);
@@ -166,14 +180,14 @@ pub(super) fn net(root: &Path, rates: &mut Rates, filter: &Filter) -> Sample {
         );
         let mut row = row([
             ("interface", name.into()),
-            ("rx_bps", rates.per_sec(rx_bytes).into()),
-            ("tx_bps", rates.per_sec(tx_bytes).into()),
-            ("rx_pps", rates.per_sec(rx_packets).into()),
-            ("tx_pps", rates.per_sec(tx_packets).into()),
-            ("rx_errors_s", rates.per_sec(rx_errors).into()),
-            ("tx_errors_s", rates.per_sec(tx_errors).into()),
-            ("rx_drops_s", rates.per_sec(rx_drops).into()),
-            ("tx_drops_s", rates.per_sec(tx_drops).into()),
+            ("rx_bps", known(rates.per_sec(rx_bytes))),
+            ("tx_bps", known(rates.per_sec(tx_bytes))),
+            ("rx_pps", known(rates.per_sec(rx_packets))),
+            ("tx_pps", known(rates.per_sec(tx_packets))),
+            ("rx_errors_s", known(rates.per_sec(rx_errors))),
+            ("tx_errors_s", known(rates.per_sec(tx_errors))),
+            ("rx_drops_s", known(rates.per_sec(rx_drops))),
+            ("tx_drops_s", known(rates.per_sec(tx_drops))),
         ]);
         entity(&mut row, name);
         rows.push(row);
@@ -193,10 +207,14 @@ pub(super) fn tcp(root: &Path, rates: &mut Rates) -> Sample {
         "tcp",
         [field("RetransSegs"), field("OutRsts"), field("ActiveOpens")],
     );
-    let mut states = [0; 4];
+    // ESTABLISHED, TIME_WAIT, CLOSE_WAIT and LISTEN, unknown until a file reports them.
+    let mut states: [Option<u64>; 4] = [None; 4];
     let mut observed = false;
     for file in ["tcp", "tcp6"] {
         if let Ok(input) = fs::File::open(root.join(file)) {
+            if !observed {
+                states = [Some(0); 4];
+            }
             observed = true;
             let mut reader = BufReader::new(input);
             let mut line = String::new();
@@ -213,34 +231,36 @@ pub(super) fn tcp(root: &Path, rates: &mut Rates) -> Sample {
                     Some("0A") => 3,
                     _ => continue,
                 };
-                states[index] += 1;
+                if let Some(state) = &mut states[index] {
+                    *state += 1;
+                }
             }
         }
     }
     if !observed {
+        // Without the socket tables only these two are counted; the others stay empty.
         let sockstat = text(&root, "sockstat");
-        states[0] = field("CurrEstab").unwrap_or_default();
-        states[1] = sockstat
-            .lines()
-            .find_map(|line| {
-                let mut words = words(line.strip_prefix("TCP:")?);
-                words.find(|word| *word == "tw")?;
-                number(words.next())
-            })
-            .unwrap_or_default();
+        states[0] = field("CurrEstab");
+        states[1] = sockstat.lines().find_map(|line| {
+            let mut words = words(line.strip_prefix("TCP:")?);
+            words.find(|word| *word == "tw")?;
+            number(words.next())
+        });
     }
     Ok(vec![row([
-        ("established", integer(states[0])),
-        ("time_wait", integer(states[1])),
-        ("close_wait", integer(states[2])),
-        ("listen", integer(states[3])),
-        ("retrans_s", rates.per_sec(retrans).into()),
-        ("resets_s", rates.per_sec(resets).into()),
-        ("active_opens_s", rates.per_sec(opens).into()),
+        ("established", count(states[0])),
+        ("time_wait", count(states[1])),
+        ("close_wait", count(states[2])),
+        ("listen", count(states[3])),
+        ("retrans_s", known(rates.per_sec(retrans))),
+        ("resets_s", known(rates.per_sec(resets))),
+        ("active_opens_s", known(rates.per_sec(opens))),
     ])])
 }
 
 pub(super) struct Mount<'a> {
+    /// The filesystem's `major:minor`.
+    pub device: &'a str,
     pub root: String,
     pub target: String,
     pub filesystem: &'a str,
@@ -251,14 +271,16 @@ pub(super) struct Mount<'a> {
 pub(super) fn mounts(input: &str) -> impl Iterator<Item = Mount<'_>> {
     input.lines().filter_map(|line| {
         let (mount, filesystem) = line.split_once(" - ")?;
-        let mut mount = words(mount).skip(3);
+        let mut mount = words(mount).skip(2);
         let mut filesystem = words(filesystem);
+        let device = mount.next()?;
         let root = unescape_mount(mount.next()?);
         let target = unescape_mount(mount.next()?);
         let options = mount.next()?;
         let fstype = filesystem.next()?;
         filesystem.next()?;
         Some(Mount {
+            device,
             root,
             target,
             filesystem: fstype,
@@ -266,6 +288,37 @@ pub(super) fn mounts(input: &str) -> impl Iterator<Item = Mount<'_>> {
             super_options: filesystem.next()?,
         })
     })
+}
+
+/// The mounts of the monitor's own mount namespace that a host root mounted at `root`
+/// shows, by the host path they show, with their device and filesystem root. `None`
+/// unless `root` is another root whose `proc` is a mount here: a container watching the
+/// host, where a path under `root` is the host's mount only if it is mounted there too.
+/// A plain directory tree (a fixture) is taken as it is.
+fn mounted_under(root: &Path) -> Option<HashMap<String, (String, String)>> {
+    if root == Path::new("/") {
+        return None;
+    }
+    let base = fs::canonicalize(root).ok()?;
+    let base = base.to_str()?.trim_end_matches('/').to_owned();
+    let own = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut under = HashMap::new();
+    for mount in mounts(&own) {
+        let host = if mount.target == base {
+            "/".to_owned()
+        } else if let Some(path) = mount
+            .target
+            .strip_prefix(&base)
+            .filter(|path| path.starts_with('/'))
+        {
+            path.to_owned()
+        } else {
+            continue;
+        };
+        // A later mount over the same path hides the earlier one.
+        under.insert(host, (mount.device.to_owned(), mount.root));
+    }
+    under.contains_key("/proc").then_some(under)
 }
 
 fn unescape_mount(field: &str) -> String {
@@ -287,22 +340,19 @@ fn unescape_mount(field: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+/// The filesystems of the host, one row per mount. Sizes are measured at the mount's path
+/// under `root` (`NABEDRA_MONITOR_ROOT`), where a container must mount the host's root
+/// filesystem. A mount whose path there is not that same mount, or cannot be measured,
+/// keeps its row without sizes.
 pub(super) fn filesystems(root: &Path, filter: &Filter) -> Sample {
     let host_mount = root != Path::new("/") && root.join("proc/1/mountinfo").is_file();
-    let (mount_source, mount_root) = if host_mount {
-        let host_root = root.join("proc/1/root");
-        (
-            "proc/1/mountinfo",
-            if host_root.is_dir() {
-                host_root
-            } else {
-                root.to_path_buf()
-            },
-        )
+    let mount_source = if host_mount {
+        "proc/1/mountinfo"
     } else {
-        ("proc/self/mountinfo", root.to_path_buf())
+        "proc/self/mountinfo"
     };
     let mountinfo = required(root, mount_source)?;
+    let mounted = mounted_under(root);
     let mut visible = std::collections::BTreeMap::new();
     for mount in mounts(&mountinfo) {
         visible.insert(mount.target.clone(), mount);
@@ -341,7 +391,7 @@ pub(super) fn filesystems(root: &Path, filter: &Filter) -> Sample {
         {
             continue;
         }
-        let Some(path) = local_path(&mount_root, &name) else {
+        let Some(path) = local_path(root, &name) else {
             continue;
         };
         let mut row = row([
@@ -353,7 +403,16 @@ pub(super) fn filesystems(root: &Path, filter: &Filter) -> Sample {
             ),
         ]);
         entity(&mut row, &name);
-        stat_filesystem(&path, &mut row);
+        // In a container, a path under the root that is not this mount (a directory of
+        // the container's own filesystem, say) would give another filesystem's sizes.
+        let same = mounted.as_ref().is_none_or(|mounted| {
+            mounted
+                .get(&name)
+                .is_some_and(|(device, root)| device == mount.device && *root == mount.root)
+        });
+        if same {
+            stat_filesystem(&path, &mut row);
+        }
         rows.push(row);
     }
     Ok(rows)
@@ -385,17 +444,22 @@ fn stat_filesystem(path: &Path, row: &mut Row) {
         .saturating_sub(stat.f_bfree)
         .saturating_mul(stat.f_frsize);
     let inodes_used = stat.f_files.saturating_sub(stat.f_ffree);
+    // A filesystem without blocks or without an inode count (btrfs, vfat) has no share
+    // to report: those percentages stay empty.
     row.extend(super::row([
         ("total_b", integer(total)),
         ("used_b", integer(used)),
         ("free_b", integer(free)),
         (
             "used_pct",
-            pct(used as f64, (used as f64) + (free as f64)).into(),
+            known(share(
+                Some(used as f64),
+                Some((used as f64) + (free as f64)),
+            )),
         ),
         (
             "inodes_used_pct",
-            pct(inodes_used as f64, stat.f_files as f64).into(),
+            known(share(Some(inodes_used as f64), Some(stat.f_files as f64))),
         ),
     ]));
 }

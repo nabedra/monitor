@@ -4,11 +4,14 @@ mod service;
 use clap::{Args, Parser, Subcommand};
 use daemon::Compiled;
 use nabedra_monitor::Error;
-use nabedra_monitor::config::{self, Config, MANAGED_CONFIG, Preset, TargetSpec};
+use nabedra_monitor::collect;
+use nabedra_monitor::config::{
+    self, CATEGORIES, Config, MANAGED_CONFIG, Preset, Settings, TargetSpec, TokenUnavailable,
+};
 use nabedra_monitor::model::{self, Source};
-use nabedra_monitor::sink::Client;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use nabedra_monitor::sink::{Client, Conflict, TableSpec};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +21,7 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Config to use for foreground and inspection commands.
+    /// Config file to use instead of the installed one.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -27,122 +30,157 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operation {
-    /// Install and start the systemd service.
-    #[command(visible_alias = "init")]
-    Install(Install),
-    /// Read the agent's last published status.
+    /// Check the target, prepare the table, and install and start the systemd service.
+    Init(Init),
+    /// Start the systemd service and enable it at boot.
+    Start,
+    /// Stop the systemd service and disable it at boot.
+    Stop,
+    /// Show the monitor's last published status.
     Status {
+        /// Print the status as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Stop the systemd service and disable it at boot.
-    Stop,
-    /// Start the systemd service and enable it at boot.
-    Start,
     /// Remove the installed systemd service.
     #[command(visible_aliases = ["delete", "remove"])]
     Uninstall {
+        /// Also remove the configuration, the token and the state, including unsent rows.
         #[arg(long)]
         purge: bool,
     },
-    /// Inspect or change the current target.
-    Target {
-        #[command(subcommand)]
-        command: Option<TargetCommand>,
+    /// Show the target, or change its URL, token, table, database or CA file.
+    Target(TargetArgs),
+    /// List each category's columns, with their type and unit.
+    Metrics {
+        /// List only this category's columns, such as cpu.
+        category: Option<String>,
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Inspect or change which collectors run.
-    Collect {
-        #[command(subcommand)]
-        command: Option<CollectCommand>,
-    },
-    /// Update sampling intervals or the flush cadence.
-    Cadence {
-        collector: Option<String>,
-        #[arg(long, conflicts_with = "flush")]
-        interval: Option<String>,
-        #[arg(long, conflicts_with = "collector")]
-        flush: Option<String>,
-    },
-    /// Inspect or configure a collector's table columns.
-    Columns {
-        collector: String,
-        #[arg(long, value_delimiter = ',')]
-        only: Vec<String>,
-        #[arg(long, value_name = "FIELD=COLUMN")]
-        rename: Vec<String>,
+    /// Turn a category on, with the settings it had when it was turned off.
+    Enable {
+        /// The category to turn on, such as process.
+        category: String,
+        /// How often to sample and send this category, such as 10s.
+        #[arg(long)]
+        every: Option<String>,
+        /// Write this category to its own table.
         #[arg(long)]
         table: Option<String>,
+        /// Number of processes to report (process only).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1024))]
+        top: Option<u64>,
     },
-    /// Inspect, validate, edit or replace the configuration.
+    /// Turn a category off. Its settings are kept for a later enable.
+    Disable {
+        /// The category to turn off, such as net.
+        category: String,
+    },
+    /// Set how often to sample and send: "every 30s" for all categories, or
+    /// "every cpu 10s" for one.
+    Every {
+        /// A duration such as 30s for every category, or a category followed by DURATION.
+        #[arg(value_name = "CATEGORY|DURATION")]
+        first: String,
+        /// The category's interval, such as 10s, when the first argument is a category.
+        #[arg(value_name = "DURATION")]
+        second: Option<String>,
+    },
+    /// Write a column under another name. Renaming it back to its default name undoes it.
+    Rename {
+        /// The column's default name, such as cpu_user_pct, or its current name.
+        column: String,
+        /// The name to write it under.
+        new_name: String,
+    },
+    /// Show, edit, validate or apply the configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Sample once and print rows.
+    /// Sample every enabled category once and print the rows.
     Test {
-        /// Write the sampled rows through the OLAP sink.
+        /// Also write the rows to the target.
         #[arg(long)]
         send: bool,
     },
-    /// Check the local collectors, readiness, authorization and batch limits.
+    /// Check procfs, the target, authorization and the tables.
     Doctor,
-    /// List registered shards on the current target.
-    Tables,
-    /// Run in the foreground for systemd or containers.
+    /// Run in the foreground for systemd or containers. Requires --config.
     Run,
 }
 
 #[derive(Args)]
-struct Install {
-    #[arg(conflicts_with_all = ["url", "database", "token_file", "ca_file", "preset"])]
+struct Init {
+    /// Config file to install. Cannot be combined with the other options.
+    #[arg(conflicts_with_all = ["url", "token", "table", "name", "preset", "database", "ca_file"])]
     file: Option<PathBuf>,
-    #[arg(long, requires = "token_file")]
+    /// Origin URL of the database or gateway, such as https://example.db.nabedra.com.
+    /// Asked for on a terminal when absent.
+    #[arg(long)]
     url: Option<String>,
+    /// Data token. Without it, NABEDRA_TOKEN is read, else the token is asked for on a
+    /// terminal. NABEDRA_TOKEN keeps it out of the process list and shell history; sudo
+    /// passes it on only with --preserve-env=NABEDRA_TOKEN.
     #[arg(long)]
-    database: Option<String>,
+    token: Option<String>,
+    /// Table for every category (default "monitor").
     #[arg(long)]
-    token_file: Option<PathBuf>,
+    table: Option<String>,
+    /// Identifier for this monitor, written to the "name" column.
     #[arg(long)]
-    ca_file: Option<PathBuf>,
+    name: Option<String>,
+    /// Which categories are on (default standard).
     #[arg(long, value_enum)]
     preset: Option<Preset>,
+    /// Database name for a gateway that authorizes named databases.
+    #[arg(long)]
+    database: Option<String>,
+    /// PEM bundle for a private CA.
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
 }
 
-#[derive(Subcommand)]
-enum TargetCommand {
-    /// Verify a new target and update the configuration.
-    Set {
-        #[arg(long)]
-        url: String,
-        #[arg(long)]
-        database: Option<String>,
-        #[arg(long)]
-        token_file: PathBuf,
-        #[arg(long)]
-        ca_file: Option<PathBuf>,
-        #[arg(long)]
-        drop_buffer: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum CollectCommand {
-    /// Enable a collector.
-    Enable {
-        collector: String,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1000))]
-        top: Option<u64>,
-    },
-    /// Disable a collector.
-    Disable { collector: String },
+#[derive(Args)]
+struct TargetArgs {
+    /// New origin URL of the database or gateway.
+    #[arg(long)]
+    url: Option<String>,
+    /// New data token. Without it, the stored token is kept as it is.
+    #[arg(long)]
+    token: Option<String>,
+    /// New table for every category without a table of its own.
+    #[arg(long)]
+    table: Option<String>,
+    /// Database name. An empty value removes it.
+    #[arg(long)]
+    database: Option<String>,
+    /// PEM bundle for a private CA. An empty value removes it.
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
+    /// Discard rows still queued for the previous target.
+    #[arg(long)]
+    drop_buffer: bool,
 }
 
 #[derive(Subcommand)]
 enum ConfigCommand {
+    /// Print the configuration with the token redacted.
     Show,
+    /// Edit the configuration in $VISUAL or $EDITOR and apply it.
     Edit,
-    Validate { file: PathBuf },
-    Apply { file: PathBuf },
+    /// Check a config file without applying it.
+    Validate {
+        /// The config file to check.
+        file: PathBuf,
+    },
+    /// Replace the configuration with a file.
+    Apply {
+        /// The config file to apply.
+        file: PathBuf,
+    },
 }
 
 struct Failure {
@@ -181,33 +219,37 @@ fn dispatch(cli: Cli) -> CliResult<()> {
         .as_deref()
         .unwrap_or_else(|| Path::new(MANAGED_CONFIG));
     match cli.command {
-        Operation::Install(arguments) => install(arguments),
+        Operation::Init(arguments) => init(arguments),
         Operation::Status { json } => status(path, json),
         Operation::Stop => Ok(service::stop()?),
         Operation::Start => Ok(service::start()?),
         Operation::Uninstall { purge } => Ok(service::uninstall(purge)?),
-        Operation::Target { command } => target(path, command),
-        Operation::Collect { command } => collect(path, command),
-        Operation::Cadence {
-            collector,
-            interval,
-            flush,
-        } => cadence(path, collector, interval, flush),
-        Operation::Columns {
-            collector,
-            only,
-            rename,
+        Operation::Target(arguments) => target(path, arguments),
+        Operation::Metrics { category, json } => metrics(path, category, json),
+        Operation::Enable {
+            category,
+            every,
             table,
-        } => columns(path, collector, only, rename, table),
+            top,
+        } => enable(path, &category, every, table, top),
+        Operation::Disable { category } => {
+            let name = category_name(&category)?;
+            change(path, |raw, _| {
+                disable_category(raw, name);
+                Ok(())
+            })
+        }
+        Operation::Every { first, second } => every(path, first, second),
+        Operation::Rename { column, new_name } => rename(path, &column, new_name),
         Operation::Config { command } => config_command(path, command),
         Operation::Test { send } => {
             let raw = config::load(path).map_err(invalid)?;
             let compiled = Compiled::from_local_host(raw, path).map_err(invalid)?;
-            let target = compiled.settings.target.clone();
+            let target = compiled.target.clone();
             let batches = daemon::sample_once(compiled)?;
             let result: Vec<Value> = batches
                 .iter()
-                .map(|batch| json!({"table": batch.shard, "rows": batch.rows}))
+                .map(|batch| json!({"table": batch.table.name, "rows": batch.rows}))
                 .collect();
             print_json(&result)?;
             if send {
@@ -216,12 +258,6 @@ fn dispatch(cli: Cli) -> CliResult<()> {
             Ok(())
         }
         Operation::Doctor => doctor(path),
-        Operation::Tables => {
-            let compiled = load(path)?;
-            let entries = Client::new(&compiled.settings.target)?
-                .tables(&compiled.settings.raw.tables.prefix)?;
-            print_json(&entries)
-        }
         Operation::Run => {
             if cli.config.is_none() {
                 return Err(invalid("run requires --config FILE"));
@@ -232,92 +268,79 @@ fn dispatch(cli: Cli) -> CliResult<()> {
     }
 }
 
-fn install(arguments: Install) -> CliResult<()> {
+fn init(arguments: Init) -> CliResult<()> {
+    // Check the file or the options before anything that needs root, systemd, the token
+    // or the network, so a mistake is reported where it was made.
+    let options = Path::new("monitor.json");
+    let terminal = io::stdin().is_terminal();
+    let token = given_token(arguments.token.clone());
+    if let Some(file) = &arguments.file {
+        check_offline(&config::load(file).map_err(invalid)?, file)?;
+    } else {
+        if arguments.url.is_none() && !terminal {
+            return Err(invalid("provide a config file or --url"));
+        }
+        if token.is_none() && !terminal {
+            return Err(invalid("provide --token or set NABEDRA_TOKEN"));
+        }
+        // Neither placeholder is used beyond this check: a missing URL and the token are
+        // asked for, and checked, once root and systemd are confirmed.
+        let url = arguments
+            .url
+            .clone()
+            .unwrap_or_else(|| "https://localhost".into());
+        check_offline(&flag_config(&arguments, url, "unchecked".into()), options)?;
+    }
+
     service::assert_available()?;
     if service::installed() {
         return Err(error(
             "nabedra-monitor is already installed. Use config apply or uninstall first",
         ));
     }
-    let compiled = if let Some(file) = arguments.file {
-        load(&file)?
+    let compiled = if let Some(file) = &arguments.file {
+        load(file)?
     } else {
-        let preset = arguments.preset.unwrap_or_default();
-        let scripted = arguments.url.is_some();
-        let url = match arguments.url {
-            Some(url) => url,
-            None if io::stdin().is_terminal() => prompt("Database URL")?,
-            None => {
-                return Err(invalid(
-                    "provide an install config file or --url and --token-file",
-                ));
-            }
-        };
-        let database = if scripted || arguments.database.is_some() {
-            arguments.database
-        } else {
-            nonempty(prompt("Database name (blank for default)")?)
-        };
-        let token = if arguments.token_file.is_none() {
-            Some(rpassword::prompt_password("Data token: ").map_err(error)?)
-        } else {
-            None
-        };
-        let target = TargetSpec {
-            url,
-            database,
-            token,
-            token_file: arguments.token_file,
-            ca_file: arguments.ca_file,
-            credential_id: None,
-        };
-        let mut raw = Config::new(target, preset);
-        if !scripted {
-            let selected = prompt(
-                "Collectors (comma-separated names, blank for preset) [host,disk,fs,net,process,cgroup,check,exec]",
-            )?;
-            if !selected.is_empty() {
-                let mut enabled = Vec::new();
-                for name in selected.split(',').map(str::trim) {
-                    if name == "host" {
-                        enabled.extend(["cpu", "memory", "pressure", "system"]);
-                    } else {
-                        let name = collector_name(name)?;
-                        if ["check", "exec"].contains(&name) {
-                            return Err(invalid(
-                                "check and exec require options in an install config file",
-                            ));
-                        }
-                        enabled.push(name);
-                    }
-                }
-                for name in config::COLLECTORS {
-                    let value = if enabled.contains(name) || *name == "agent" {
-                        json!({})
-                    } else {
-                        Value::Bool(false)
-                    };
-                    raw.collectors.insert((*name).into(), value);
-                }
-            }
-            raw.interval = nonempty(prompt("Sample interval with unit (blank for preset)")?);
-            println!("Labels (key=value, blank to finish)");
-            loop {
-                let label = prompt("Label")?;
-                if label.is_empty() {
-                    break;
-                }
-                let (name, value) = label
-                    .split_once('=')
-                    .ok_or_else(|| invalid("label must be key=value"))?;
-                if raw.labels.insert(name.into(), value.into()).is_some() {
-                    return Err(invalid(format!("duplicate label: {name}")));
-                }
-            }
+        if service::preserved_config() {
+            return Err(error(format!(
+                "{MANAGED_CONFIG} was kept by a previous uninstall. Reuse it with \"nabedra-monitor init {MANAGED_CONFIG}\", or remove it with \"nabedra-monitor uninstall --purge\" and run init again"
+            )));
         }
-        compile(raw, Path::new("config.json"))?
+        let url = match &arguments.url {
+            Some(url) => url.clone(),
+            None => prompt("Database URL")?,
+        };
+        let token = match token {
+            Some(token) => token,
+            None => rpassword::prompt_password("Data token: ").map_err(error)?,
+        };
+        compile(flag_config(&arguments, url, token), options)?
     };
-    Ok(service::install(compiled)?)
+    Ok(service::init(compiled)?)
+}
+
+/// The config that `init` options describe.
+fn flag_config(arguments: &Init, url: String, token: String) -> Config {
+    let mut raw = Config::new(TargetSpec {
+        url,
+        token: Some(token),
+        table: arguments.table.clone(),
+        database: arguments.database.clone(),
+        ca_file: arguments.ca_file.clone(),
+        ..TargetSpec::default()
+    });
+    raw.name.clone_from(&arguments.name);
+    raw.preset = arguments.preset;
+    raw
+}
+
+/// `--token`, else a nonempty NABEDRA_TOKEN. Only `init` reads the environment.
+fn given_token(flag: Option<String>) -> Option<String> {
+    flag.or_else(|| {
+        std::env::var("NABEDRA_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty())
+    })
 }
 
 fn prompt(label: &str) -> CliResult<String> {
@@ -330,22 +353,76 @@ fn prompt(label: &str) -> CliResult<String> {
     Ok(line.trim().into())
 }
 
-fn nonempty(value: String) -> Option<String> {
-    (!value.is_empty()).then_some(value)
-}
-
 fn load(path: &Path) -> CliResult<Compiled> {
     compile(config::load(path).map_err(invalid)?, path)
 }
 
 fn compile(config: Config, path: &Path) -> CliResult<Compiled> {
     let compiled = Compiled::new(config, path).map_err(invalid)?;
-    Client::new(&compiled.settings.target).map_err(invalid)?;
+    Client::new(&compiled.target).map_err(invalid)?;
     Ok(compiled)
 }
 
+/// Validate a config without resolving the target token.
+fn layout(path: &Path) -> CliResult<Settings> {
+    config::load(path)
+        .and_then(|raw| raw.settings(path))
+        .map_err(invalid)
+}
+
+/// Validate everything that does not need the token, the network or the system:
+/// the settings, the target URL and database, and the CA file.
+fn check_offline(raw: &Config, path: &Path) -> CliResult<Settings> {
+    let settings = raw.clone().settings(path).map_err(invalid)?;
+    // The endpoint has no token. The client is only built to check the CA file and
+    // is dropped without sending anything.
+    Client::new(&raw.target_endpoint(path).map_err(invalid)?).map_err(invalid)?;
+    Ok(settings)
+}
+
+/// A config checked for a local edit.
+enum Checked {
+    /// The token was read, so the target can be contacted.
+    Ready(Compiled),
+    /// Everything except the token is valid. `reason` names the key, never a value.
+    NoToken { settings: Settings, reason: String },
+}
+
+fn check_local(raw: Config, path: &Path) -> CliResult<Checked> {
+    let settings = check_offline(&raw, path)?;
+    match compile(raw, path) {
+        Ok(compiled) => Ok(Checked::Ready(compiled)),
+        Err(failure) => match failure.error.downcast::<TokenUnavailable>() {
+            Ok(reason) => Ok(Checked::NoToken {
+                settings,
+                reason: reason.to_string(),
+            }),
+            Err(error) => Err(Failure {
+                code: failure.code,
+                error,
+            }),
+        },
+    }
+}
+
+/// Why the daemon stopped itself, read from the `halted` key of its state file.
+///
+/// The daemon (`daemon::State::halted`) writes the reason just before it exits with
+/// `daemon::HALT_EXIT` on an error that retrying cannot fix, and clears it at its next
+/// start. The key is read from the raw JSON so that this does not depend on the field.
+fn halted_reason(directory: &Path) -> Option<String> {
+    let bytes = fs::read(directory.join("state.json")).ok()?;
+    let state: Value = serde_json::from_slice(&bytes).ok()?;
+    state
+        .get("halted")?
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .map(str::to_owned)
+}
+
 fn status(path: &Path, as_json: bool) -> CliResult<()> {
-    let directory = if path == Path::new(MANAGED_CONFIG) && service::installed() {
+    let managed = path == Path::new(MANAGED_CONFIG) && service::installed();
+    let directory = if managed {
         PathBuf::from(config::STATE_DIR)
     } else {
         daemon::state_dir()
@@ -357,19 +434,41 @@ fn status(path: &Path, as_json: bool) -> CliResult<()> {
     object.remove("buffer_epoch");
     object.remove("sampler_dropped");
     object.insert("running".into(), Value::Bool(running));
+    // A running daemon has cleared the reason at its start, so one seen while it runs
+    // is from the previous run and is not shown.
+    object.remove("halted");
+    let halted = if running {
+        None
+    } else {
+        halted_reason(&directory)
+    };
+    if let Some(reason) = &halted {
+        object.insert("halted".into(), json!(reason));
+    }
     if object
         .get("target")
         .and_then(Value::as_str)
         .is_none_or(str::is_empty)
         && let Ok(config) = load(path)
     {
-        object.insert("target".into(), json!(config.settings.target.url));
-        object.insert("database".into(), json!(config.settings.target.database));
+        object.insert("target".into(), json!(config.target.url));
+        object.insert("database".into(), json!(config.target.database));
     }
     if as_json {
         print_json(&view)?;
     } else {
         println!("Running       {}", if running { "yes" } else { "no" });
+        if let Some(reason) = &halted {
+            println!("Stopped       {reason}");
+            println!(
+                "Next          Fix the cause, then {}. Buffered rows are kept",
+                if managed {
+                    "run \"nabedra-monitor start\""
+                } else {
+                    "start \"nabedra-monitor run\" again"
+                }
+            );
+        }
         println!("Target        {}", object["target"].as_str().unwrap_or(""));
         println!(
             "Database      {}",
@@ -385,6 +484,21 @@ fn status(path: &Path, as_json: bool) -> CliResult<()> {
         );
         println!("Rows sent     {}", object["rows_sent"]);
         println!("Rows dropped  {}", object["rows_dropped"]);
+        // The reason stays after later writes succeed, until rows are dropped again.
+        if let Some(drop) = object.get("last_drop").and_then(Value::as_object) {
+            let when = drop.get("at_ms").and_then(Value::as_i64).map_or_else(
+                || "unknown time".into(),
+                |ms| {
+                    chrono::DateTime::from_timestamp_millis(ms)
+                        .map_or_else(|| ms.to_string(), |date| date.to_rfc3339())
+                },
+            );
+            println!(
+                "Last drop     {} rows at {when}: {}",
+                drop.get("rows").and_then(Value::as_u64).unwrap_or_default(),
+                drop.get("reason").and_then(Value::as_str).unwrap_or("")
+            );
+        }
         println!("Buffered rows {}", object["buffered_rows"]);
         println!("Errors        {}", object["errors"]);
         if let Some(error) = object["last_error"].as_str() {
@@ -394,221 +508,414 @@ fn status(path: &Path, as_json: bool) -> CliResult<()> {
     Ok(())
 }
 
-fn target(path: &Path, command: Option<TargetCommand>) -> CliResult<()> {
-    let Some(TargetCommand::Set {
+fn target(path: &Path, arguments: TargetArgs) -> CliResult<()> {
+    let TargetArgs {
         url,
+        token,
+        table,
         database,
-        token_file,
         ca_file,
         drop_buffer,
-    }) = command
-    else {
-        let compiled = load(path)?;
+    } = arguments;
+    if url.is_none()
+        && token.is_none()
+        && table.is_none()
+        && database.is_none()
+        && ca_file.is_none()
+        && !drop_buffer
+    {
+        let settings = layout(path)?;
+        let raw = &settings.raw;
         return print_json(
-            &json!({"url": compiled.settings.target.url, "database": compiled.settings.target.database}),
+            &json!({"url": raw.target.url, "database": raw.target.database, "table": raw.table()}),
         );
-    };
+    }
     let _lock = config_lock(path)?;
     let mut raw = config::load(path).map_err(invalid)?;
-    raw.target = TargetSpec {
-        url,
-        database,
-        token: None,
-        token_file: Some(token_file.canonicalize().map_err(invalid)?),
-        ca_file: ca_file
-            .map(|path| path.canonicalize())
-            .transpose()
-            .map_err(invalid)?,
-        credential_id: None,
-    };
+    if let Some(url) = url {
+        raw.target.url = url;
+    }
+    if let Some(table) = table {
+        raw.target.table = Some(table);
+    }
+    if let Some(database) = database {
+        raw.target.database = (!database.is_empty()).then_some(database);
+    }
+    if let Some(ca_file) = ca_file {
+        raw.target.ca_file = if ca_file.as_os_str().is_empty() {
+            None
+        } else {
+            Some(ca_file.canonicalize().map_err(|failure| {
+                invalid(format!("--ca-file could not be read ({})", failure.kind()))
+            })?)
+        };
+    }
+    // Only --token changes the token. The stored token, token file or managed credential
+    // is otherwise kept as it is, so a monitor started elsewhere can still load the file.
+    if let Some(token) = token {
+        raw.target.token = Some(token);
+        raw.target.token_file = None;
+        raw.target.credential_id = None;
+    }
     if drop_buffer {
         raw.buffer.epoch = Some(Uuid::new_v4());
     }
     let compiled = compile(raw, path)?;
-    Client::new(&compiled.settings.target)?.probe_write()?;
+    // Nothing is saved unless the new target accepts writes and every table is ready.
+    let unchanged = |failure: Error| error(format!("{failure}. The configuration was not changed"));
+    let mut client = Client::new(&compiled.target)?;
+    client.probe_write().map_err(unchanged)?;
+    for spec in compiled.specs() {
+        client.ensure_table(&spec).map_err(unchanged)?;
+    }
     save(path, compiled)
 }
 
-fn collect(path: &Path, command: Option<CollectCommand>) -> CliResult<()> {
-    let Some(command) = command else {
-        let compiled = load(path)?;
-        let rows = estimates(&compiled);
-        println!(
-            "{:<10} {:<8} {:>10} {:<26} {:>14}",
-            "Collector", "Enabled", "Interval", "Table", "Est. rows/day"
-        );
-        for selection in &compiled.settings.collectors {
-            let table = compiled
-                .plans
-                .iter()
-                .find(|table| table.collectors.contains(&selection.name));
-            let (table, count) = table.map_or(("-", 0), |table| {
-                (table.logical.as_str(), rows[&table.logical])
-            });
-            println!(
-                "{:<10} {:<8} {:>9}s {:<26} {:>14}",
-                selection.name,
-                if selection.enabled { "yes" } else { "no" },
-                selection.interval.as_secs(),
-                table,
-                count
-            );
-        }
-        return Ok(());
-    };
-    change(path, |raw| {
-        match command {
-            CollectCommand::Enable { collector, top } => {
-                let name = collector_name(&collector)?;
-                if top.is_some() && name != "process" {
-                    return Err(invalid("--top applies to process"));
-                }
-                let source = raw.collector_options(name).map_err(invalid)?;
-                if let Some(top) = top {
-                    source.insert("top".into(), json!(top));
-                }
-            }
-            CollectCommand::Disable { collector } => {
-                let name = collector_name(&collector)?;
-                raw.collectors.insert(name.into(), Value::Bool(false));
-            }
-        }
-        Ok(())
-    })
-}
-
-fn cadence(
-    path: &Path,
-    collector: Option<String>,
-    interval: Option<String>,
-    flush: Option<String>,
-) -> CliResult<()> {
-    if interval.is_none() && flush.is_none() {
-        return Err(invalid("provide --interval or --flush"));
-    }
-    change(path, |raw| {
-        if let Some(flush) = flush {
-            raw.flush = flush;
-        }
-        if let Some(interval) = interval {
-            if let Some(collector) = collector {
-                let name = collector_name(&collector)?;
-                let settings = raw.clone().settings(path).map_err(invalid)?;
-                if !settings
-                    .collectors
-                    .iter()
-                    .any(|source| source.name == name && source.enabled)
-                {
-                    return Err(invalid(format!("collector {name} is disabled")));
-                }
-                raw.collector_options(name)
-                    .map_err(invalid)?
-                    .insert("interval".into(), json!(interval));
-            } else {
-                let settings = raw.clone().settings(path).map_err(invalid)?;
-                raw.interval = Some(interval.clone());
-                for source in settings.collectors.iter().filter(|source| source.enabled) {
-                    raw.collector_options(&source.name)
-                        .map_err(invalid)?
-                        .insert("interval".into(), json!(interval));
-                }
-            }
-        }
-        Ok(())
-    })
-}
-
-fn columns(
-    path: &Path,
-    collector: String,
-    only: Vec<String>,
-    rename: Vec<String>,
+#[derive(Serialize)]
+struct MetricRow {
+    /// "fixed" for the columns of every row, "label" for label columns and "metric"
+    /// for a category's columns.
+    group: &'static str,
+    /// The category of a metric column, null for fixed and label columns.
+    category: Option<&'static str>,
+    column: String,
+    #[serde(rename = "type")]
+    ty: &'static str,
+    unit: &'static str,
+    /// When the column is written only under a condition, such as "only with per_core".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    every: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     table: Option<String>,
-) -> CliResult<()> {
-    let name = collector_name(&collector)?;
-    if !only.is_empty() || !rename.is_empty() || table.is_some() {
-        change(path, |raw| {
-            let selection = raw.collector_options(name).map_err(invalid)?;
-            if !only.is_empty() {
-                selection.insert("fields".into(), json!(only));
-            }
-            if let Some(table) = table {
-                selection.insert("table".into(), json!(table));
-            }
-            if !rename.is_empty() {
-                let map = selection
-                    .entry("rename")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .ok_or_else(|| invalid("rename must be an object"))?;
-                for pair in rename {
-                    let (field, column) = pair
-                        .split_once('=')
-                        .ok_or_else(|| invalid("rename must be FIELD=COLUMN"))?;
-                    map.insert(field.into(), json!(column));
-                }
-            }
-            Ok(())
-        })?;
-    }
+    /// The column name written after `rename`, or null when `only` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written_as: Option<Value>,
+}
 
-    let compiled = load(path)?;
-    let collector = compiled
-        .settings
-        .collectors
-        .iter()
-        .find(|source| source.name == name)
-        .expect("known collector");
-    if !collector.enabled {
-        println!("{name} is disabled");
-        if ["check", "exec"].contains(&name) {
-            return Ok(());
+fn metrics(path: &Path, category: Option<String>, as_json: bool) -> CliResult<()> {
+    let only = category.as_deref().map(category_name).transpose()?;
+    // A missing config shows the catalogue. An unreadable or invalid one does too, with
+    // a warning on stderr, so stdout stays the catalogue (and valid JSON with --json).
+    let settings = match config::load(path).and_then(|raw| raw.settings(path)) {
+        Ok(settings) => Some(settings),
+        Err(failure)
+            if failure
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(failure) => {
+            eprintln!(
+                "nabedra-monitor: warning: ignoring the configuration ({failure}). Showing the catalogue only"
+            );
+            None
+        }
+    };
+    let renamed = |column: &str| -> Option<Value> {
+        settings.as_ref().map(|settings| {
+            json!(
+                settings
+                    .raw
+                    .rename
+                    .get(column)
+                    .map_or(column, String::as_str)
+            )
+        })
+    };
+    let mut rows = Vec::new();
+    if only.is_none() {
+        for (name, ty, unit) in model::FIXED {
+            let conditional = *name == "name";
+            let written_as = if conditional
+                && settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.raw.name.is_none())
+            {
+                Some(Value::Null)
+            } else {
+                renamed(name)
+            };
+            rows.push(MetricRow {
+                group: "fixed",
+                category: None,
+                column: (*name).to_owned(),
+                ty: ty.name(),
+                unit,
+                note: conditional.then(|| "only when \"name\" is set".to_owned()),
+                on: None,
+                every: None,
+                table: None,
+                written_as,
+            });
+        }
+        if let Some(settings) = &settings {
+            for label in config::label_columns(&settings.raw) {
+                rows.push(MetricRow {
+                    group: "label",
+                    category: None,
+                    note: (!settings.raw.labels.contains_key(&label))
+                        .then(|| "only when the host reports it".to_owned()),
+                    written_as: renamed(&label),
+                    column: label,
+                    ty: model::ColumnType::Utf8.name(),
+                    unit: "",
+                    on: None,
+                    every: None,
+                    table: None,
+                });
+            }
         }
     }
-    let plan = compiled
-        .plans
+    for name in CATEGORIES
         .iter()
-        .find(|plan| plan.collectors.contains(&collector.name));
-    if let Some(plan) = plan {
-        println!("{}", plan.logical);
+        .copied()
+        .filter(|name| only.is_none_or(|only| only == *name))
+    {
+        let configured = settings
+            .as_ref()
+            .and_then(|settings| settings.category(name).map(|category| (settings, category)));
+        // A category that is off keeps its settings: list the columns they would write.
+        let mut fields: Vec<_> = match configured {
+            Some((_, category)) if category.enabled => {
+                collect::fields(name, &category.options).map_err(invalid)?
+            }
+            Some((_, category)) => collect::fields(name, &category.options)
+                .unwrap_or_else(|_| collect::catalogue(name)),
+            None => collect::catalogue(name),
+        }
+        .into_iter()
+        .map(|field| (field, None))
+        .collect();
+        // Metrics written only with an option are listed either way, with a note.
+        for (field, option) in collect::optional(name) {
+            let note = Some(format!("only with {option}"));
+            if let Some(listed) = fields
+                .iter_mut()
+                .find(|(listed, _)| listed.name == field.name)
+            {
+                listed.1 = note;
+            } else if field.identity {
+                fields.insert(0, (field, note));
+            } else {
+                fields.push((field, note));
+            }
+        }
+        let host_only = collect::host_only(name);
+        for (field, note) in &mut fields {
+            if note.is_none() && host_only.contains(&field.name.as_str()) {
+                *note = Some("empty on the per-core rows".to_owned());
+            }
+        }
+        // exec has columns only once a config declares them: list the category anyway,
+        // with where its columns come from.
+        if fields.is_empty() && name == "exec" {
+            rows.push(MetricRow {
+                group: "metric",
+                category: Some(name),
+                column: "exec_<name>".to_owned(),
+                ty: "-",
+                unit: "",
+                note: Some(
+                    "its columns come from \"collect.exec.columns\" in the config".to_owned(),
+                ),
+                on: configured.map(|(_, category)| category.enabled),
+                every: configured.map(|(_, category)| config::format_duration(category.every)),
+                table: configured.map(|(_, category)| category.table.clone()),
+                written_as: configured.map(|_| Value::Null),
+            });
+        }
+        for (field, note) in fields {
+            let column = model::column_name(name, &field.name);
+            let mut row = MetricRow {
+                group: "metric",
+                category: Some(name),
+                column: column.clone(),
+                ty: field.ty.name(),
+                unit: field.unit,
+                note,
+                on: None,
+                every: None,
+                table: None,
+                written_as: None,
+            };
+            if let Some((settings, category)) = configured {
+                let written = if category.enabled {
+                    settings
+                        .tables
+                        .iter()
+                        .flat_map(|plan| &plan.columns)
+                        .find(|written| {
+                            written.default == column
+                                && matches!(&written.source, Source::Metric { category, .. } if *category == name)
+                        })
+                        .map_or(Value::Null, |written| json!(written.name))
+                } else {
+                    json!(settings.raw.rename.get(&column).unwrap_or(&column))
+                };
+                row.on = Some(category.enabled);
+                row.every = Some(config::format_duration(category.every));
+                row.table = Some(category.table.clone());
+                row.written_as = Some(written);
+            }
+            rows.push(row);
+        }
     }
-    let configured: &[model::Column] = plan.map_or(&[], |plan| &plan.columns);
-    println!(
-        "{:<24} {:<28} {:<8} {:<8} {:<8} Fill",
-        "Field", "Column", "Type", "Unit", "Enabled"
+    if as_json {
+        return print_json(&rows);
+    }
+    let mut output = io::stdout().lock();
+    let mut line = |text: String| writeln!(output, "{}", text.trim_end()).map_err(error);
+    let mut header = format!(
+        "{:<9} {:<26} {:<8} {:<12}",
+        "CATEGORY", "COLUMN", "TYPE", "UNIT"
     );
-    for field in model::fields(name, &collector.options).map_err(invalid)? {
-        let active = configured
-            .iter()
-            .filter(|column| {
-                matches!(&column.source, Source::Field { collector, field: source }
-                if collector == name && source == &field.name)
-            })
-            .collect::<Vec<_>>();
-        if active.is_empty() {
-            println!(
-                "{:<24} {:<28} {:<8} {:<8} {:<8} {}",
-                field.name,
-                "-",
-                field.ty.name(),
-                field.unit,
-                "no",
-                field.ty.fill()
+    if settings.is_some() {
+        header = format!(
+            "{header} {:<4} {:<6} {:<20} {:<26}",
+            "ON", "EVERY", "TABLE", "WRITTEN AS"
+        );
+    }
+    line(format!("{header} NOTE"))?;
+    for row in rows {
+        let category = row.category.unwrap_or(match row.group {
+            "fixed" => "(fixed)",
+            _ => "(label)",
+        });
+        let mut text = format!(
+            "{:<9} {:<26} {:<8} {:<12}",
+            category, row.column, row.ty, row.unit
+        );
+        if settings.is_some() {
+            text = format!(
+                "{text} {:<4} {:<6} {:<20} {:<26}",
+                row.on.map_or("-", |on| if on { "yes" } else { "no" }),
+                row.every.as_deref().unwrap_or("-"),
+                row.table.as_deref().unwrap_or("-"),
+                row.written_as
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
             );
         }
-        for column in active {
-            println!(
-                "{:<24} {:<28} {:<8} {:<8} {:<8} {}",
-                field.name,
-                column.name,
-                column.ty.name(),
-                column.unit,
-                "yes",
-                column.ty.fill()
-            );
+        if let Some(note) = &row.note {
+            text = format!("{text} {note}");
         }
+        line(text)?;
     }
     Ok(())
+}
+
+/// The options object of a category, turning `true`, `false` or an absent entry into `{}`.
+fn category_object<'a>(raw: &'a mut Config, name: &str) -> &'a mut Map<String, Value> {
+    let value = raw
+        .collect
+        .entry(name.into())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !value.is_object() {
+        *value = Value::Object(Map::new());
+    }
+    value.as_object_mut().expect("category is an object")
+}
+
+/// Turn a category off. An entry with settings keeps them, with `"enabled": false`, so
+/// that `enable` restores them; any other entry becomes `false`.
+fn disable_category(raw: &mut Config, name: &str) {
+    match raw.collect.get_mut(name) {
+        Some(Value::Object(options)) if options.keys().any(|key| key != "enabled") => {
+            options.insert("enabled".into(), Value::Bool(false));
+        }
+        _ => {
+            raw.collect.insert(name.into(), Value::Bool(false));
+        }
+    }
+}
+
+/// Turn a category on, keeping its settings: remove `"enabled": false` from its entry,
+/// or write `true` when there is nothing else in it.
+fn enable_category(raw: &mut Config, name: &str) {
+    if let Some(Value::Object(options)) = raw.collect.get_mut(name) {
+        options.remove("enabled");
+        if !options.is_empty() {
+            return;
+        }
+    }
+    raw.collect.insert(name.into(), Value::Bool(true));
+}
+
+fn enable(
+    path: &Path,
+    category: &str,
+    every: Option<String>,
+    table: Option<String>,
+    top: Option<u64>,
+) -> CliResult<()> {
+    let name = category_name(category)?;
+    if top.is_some() && name != "process" {
+        return Err(invalid("--top applies only to process"));
+    }
+    change(path, |raw, _| {
+        enable_category(raw, name);
+        if every.is_none() && table.is_none() && top.is_none() {
+            return Ok(());
+        }
+        let options = category_object(raw, name);
+        if let Some(every) = every {
+            options.insert("every".into(), json!(every));
+        }
+        if let Some(table) = table {
+            options.insert("table".into(), json!(table));
+        }
+        if let Some(top) = top {
+            options.insert("top".into(), json!(top));
+        }
+        Ok(())
+    })
+}
+
+fn every(path: &Path, first: String, second: Option<String>) -> CliResult<()> {
+    change(path, |raw, before| {
+        let Some(every) = second else {
+            raw.every = Some(first);
+            return Ok(());
+        };
+        let name = category_name(&first)?;
+        if !before
+            .category(name)
+            .is_some_and(|category| category.enabled)
+        {
+            return Err(invalid(format!(
+                "category {name} is off. Turn it on with \"nabedra-monitor enable {name} --every DURATION\""
+            )));
+        }
+        category_object(raw, name).insert("every".into(), json!(every));
+        Ok(())
+    })
+}
+
+fn rename(path: &Path, column: &str, new_name: String) -> CliResult<()> {
+    change(path, |raw, before| {
+        let known = model::known_columns(raw, &before.categories);
+        let default = if known.contains(column) {
+            column.to_owned()
+        } else if let Some((default, _)) = raw.rename.iter().find(|(_, name)| *name == column) {
+            default.clone()
+        } else {
+            return Err(invalid(format!(
+                "\"{column}\" is not a column. Run \"nabedra-monitor metrics\" to list them"
+            )));
+        };
+        if new_name == default {
+            raw.rename.remove(&default);
+        } else {
+            raw.rename.insert(default, new_name);
+        }
+        Ok(())
+    })
 }
 
 fn config_command(path: &Path, command: ConfigCommand) -> CliResult<()> {
@@ -619,7 +926,11 @@ fn config_command(path: &Path, command: ConfigCommand) -> CliResult<()> {
             print_json(&raw)
         }
         ConfigCommand::Validate { file } => {
-            load(&file)?;
+            let raw = config::load(&file).map_err(invalid)?;
+            // Report every other problem first, then require the token: a config that
+            // cannot produce a token cannot connect. The token error names the key only.
+            check_offline(&raw, &file)?;
+            compile(raw, &file)?;
             println!("Configuration is valid");
             Ok(())
         }
@@ -663,20 +974,86 @@ fn apply_file(path: &Path, file: &Path) -> CliResult<()> {
             .relocate(file)
             .map_err(invalid)?;
     }
+    let current = load(path).ok();
     if path == Path::new(MANAGED_CONFIG)
         && service::installed()
-        && load(path).is_ok_and(|current| current.settings.target != compiled.settings.target)
+        && current
+            .as_ref()
+            .is_some_and(|current| current.target != compiled.target)
     {
-        Client::new(&compiled.settings.target)?.probe_write()?;
+        Client::new(&compiled.target)?.probe_write()?;
     }
+    let before = current.map(|current| current.specs()).unwrap_or_default();
+    prepare_tables(&before, &compiled)?;
     save(path, compiled)
 }
 
-fn change(path: &Path, edit: impl FnOnce(&mut Config) -> CliResult<()>) -> CliResult<()> {
+/// Apply an edit to the config at `path`. The edit sees the current settings.
+fn change(
+    path: &Path,
+    edit: impl FnOnce(&mut Config, &Settings) -> CliResult<()>,
+) -> CliResult<()> {
     let _lock = config_lock(path)?;
     let mut raw = config::load(path).map_err(invalid)?;
-    edit(&mut raw)?;
-    save(path, compile(raw, path)?)
+    let before = raw.clone().settings(path).map_err(invalid)?;
+    edit(&mut raw, &before)?;
+    let before: Vec<TableSpec> = before.tables.iter().map(|plan| plan.spec()).collect();
+    match check_local(raw, path)? {
+        Checked::Ready(compiled) => {
+            prepare_tables(&before, &compiled)?;
+            save(path, compiled)
+        }
+        Checked::NoToken { settings, reason } => {
+            if settings
+                .tables
+                .iter()
+                .any(|plan| !before.contains(&plan.spec()))
+            {
+                eprintln!(
+                    "warning: skipped the table check because the token is not available ({reason}). The monitor prepares the table when it next writes and reports problems in status"
+                );
+            }
+            if path == Path::new(MANAGED_CONFIG) {
+                service::apply_settings(&settings)?;
+            } else {
+                config::write(path, &settings.raw, 0o600)?;
+            }
+            println!("Updated {}", path.display());
+            Ok(())
+        }
+    }
+}
+
+/// Ensure tables whose name or columns changed. A definite conflict refuses the change.
+/// An unreachable target only warns: the running monitor reconciles the table itself.
+fn prepare_tables(before: &[TableSpec], compiled: &Compiled) -> CliResult<()> {
+    let changed: Vec<_> = compiled
+        .specs()
+        .into_iter()
+        .filter(|spec| !before.contains(spec))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let client = Client::new(&compiled.target)?;
+    for spec in changed {
+        match client.ensure_table(&spec) {
+            Ok(_) => println!("Table {} is ready", spec.name),
+            Err(failure) if failure.downcast_ref::<Conflict>().is_some() => {
+                return Err(error(format!(
+                    "{failure}. The configuration was not changed"
+                )));
+            }
+            Err(failure) => {
+                eprintln!(
+                    "warning: could not prepare table {} ({failure}). The monitor prepares it when it next writes and reports problems in status",
+                    spec.name
+                );
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn config_lock(path: &Path) -> CliResult<fs::File> {
@@ -697,48 +1074,53 @@ fn save(path: &Path, compiled: Compiled) -> CliResult<()> {
     Ok(())
 }
 
-fn collector_name(value: &str) -> CliResult<&'static str> {
-    let value = if value == "network" { "net" } else { value };
-    config::COLLECTORS
+fn category_name(value: &str) -> CliResult<&'static str> {
+    CATEGORIES
         .iter()
         .copied()
         .find(|name| *name == value)
-        .ok_or_else(|| invalid(format!("unknown collector: {value}")))
+        .ok_or_else(|| {
+            invalid(format!(
+                "unknown category \"{value}\". Categories: {}",
+                CATEGORIES.join(", ")
+            ))
+        })
 }
 
-fn estimates(compiled: &Compiled) -> BTreeMap<String, u64> {
-    // Estimate multi-row sources by observing the local files, without probing or running commands.
-    let mut rows = BTreeMap::new();
+/// Estimated rows per day for each table, observing local files for categories with
+/// one row per entity. It does not run checks or commands.
+fn estimates(compiled: &Compiled) -> Vec<(String, u64)> {
     let root = daemon::source_root();
-    for plan in &compiled.plans {
-        let source = &plan.collectors[0];
-        let selection = compiled
-            .settings
-            .collectors
-            .iter()
-            .find(|collector| &collector.name == source)
-            .expect("validated collector");
-        let entities = if plan.grouped_host || model::host_row(selection) || source == "exec" {
-            1
-        } else if source == "check" {
-            selection
-                .options
-                .get("targets")
-                .and_then(Value::as_array)
-                .map_or(0, |targets| targets.len() as u64)
-        } else {
-            nabedra_monitor::collect::Collector::new(source, &selection.options, &root)
-                .and_then(|mut source| source.sample(std::time::Instant::now()))
-                .map_or(0, |samples| samples.len() as u64)
-        };
-        let interval = if plan.aggregate {
-            plan.interval.max(compiled.settings.flush)
-        } else {
-            plan.interval
-        };
-        rows.insert(plan.logical.clone(), 86_400 / interval.as_secs() * entities);
-    }
-    rows
+    compiled
+        .settings
+        .tables
+        .iter()
+        .map(|plan| {
+            let rows = plan
+                .categories
+                .iter()
+                .filter_map(|name| compiled.settings.category(name))
+                .map(|category| {
+                    let option = |key| category.options.get(key).and_then(Value::as_bool);
+                    let entities = match category.name {
+                        "memory" | "pressure" | "system" | "tcp" | "agent" | "exec" => 1,
+                        "cpu" if option("per_core") != Some(true) => 1,
+                        "cgroup" if option("children") != Some(true) => 1,
+                        "check" => category
+                            .options
+                            .get("targets")
+                            .and_then(Value::as_array)
+                            .map_or(0, |targets| targets.len() as u64),
+                        name => collect::Collector::new(name, &category.options, &root)
+                            .and_then(|mut sampler| sampler.sample(std::time::Instant::now()))
+                            .map_or(0, |rows| rows.len() as u64),
+                    };
+                    86_400 / category.every.as_secs().max(1) * entities
+                })
+                .sum();
+            (plan.name.clone(), rows)
+        })
+        .collect()
 }
 
 fn doctor(path: &Path) -> CliResult<()> {
@@ -747,21 +1129,54 @@ fn doctor(path: &Path) -> CliResult<()> {
     config::read_utf8(&root.join("proc/stat"), 8 * 1024 * 1024)?;
     config::read_utf8(&root.join("proc/meminfo"), 64 * 1024)?;
     println!("Config is valid. Linux procfs is readable.");
-    let probe = Client::new(&compiled.settings.target)?.probe_write()?;
-    println!("Target is ready. Authentication and table writes work.");
-    if let Some(version) = probe.get("server_version").and_then(Value::as_str) {
-        if version.trim_start_matches('v') == "0.4.0" {
+    let mut client = Client::new(&compiled.target)?;
+    let mut probe = client.probe_write()?;
+    println!("Target is ready. Authentication and table creation work.");
+    // Nabedra Database 0.5.1 reports no version. Say something only when a server does.
+    match probe.get("server_version").and_then(Value::as_str) {
+        Some(version) if version.trim_start_matches('v') == "0.5.1" => {
             println!("Server version {version}");
-        } else {
-            println!("Server version {version} is outside the tested 0.4.0 compatibility target");
         }
-    } else {
-        println!("Server did not report a version");
+        Some(version) => {
+            println!("Server version {version} is outside the 0.5.1 compatibility target");
+        }
+        None => {
+            if let Some(probe) = probe.as_object_mut() {
+                probe.remove("server_version");
+            }
+        }
     }
     print_json(&probe)?;
-    println!("{:<30} {:>14}", "Logical table", "Est. rows/day");
-    for (table, rows) in estimates(&compiled) {
-        println!("{table:<30} {rows:>14}");
+    let estimates = estimates(&compiled);
+    let mut conflicts = Vec::new();
+    println!(
+        "{:<24} {:<16} {:>8} {:>10} {:>14}",
+        "TABLE", "STATE", "ADDS", "FREE", "EST. ROWS/DAY"
+    );
+    for (spec, (_, rows)) in compiled.specs().iter().zip(estimates) {
+        let check = client.inspect_table(spec)?;
+        let state = match (&check.conflict, check.exists) {
+            (Some(_), _) => "conflict",
+            (None, true) => "exists",
+            (None, false) => "will be created",
+        };
+        println!(
+            "{:<24} {:<16} {:>8} {:>10} {:>14}",
+            spec.name,
+            state,
+            check.add.len(),
+            check.free,
+            rows
+        );
+        if !check.add.is_empty() {
+            println!("  columns to add: {}", check.add.join(", "));
+        }
+        if let Some(conflict) = check.conflict {
+            conflicts.push(conflict);
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(error(conflicts.join("\n")));
     }
     Ok(())
 }

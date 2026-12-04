@@ -59,17 +59,19 @@ impl Options {
     }
 }
 
+/// One process. `None` is a value that could not be read: `io` and `fd` of another user's
+/// process need privileges, and a rate needs a previous sample of the same process.
 struct Process {
     path: PathBuf,
     pid: u32,
     id: String,
     name: String,
     start_ticks: u64,
-    threads: u64,
-    rss: u64,
-    cpu_pct: f64,
-    read_bps: f64,
-    write_bps: f64,
+    threads: Option<u64>,
+    rss: Option<u64>,
+    cpu_pct: Option<f64>,
+    read_bps: Option<f64>,
+    write_bps: Option<f64>,
 }
 
 pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sample {
@@ -78,8 +80,7 @@ pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sampl
     let uptime = text(&proc, "uptime");
     let uptime = words(&uptime)
         .next()
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or_default();
+        .and_then(|value| value.parse::<f64>().ok());
     let cpus = cpu_count(&text(&proc, "stat")).max(1) as f64;
     let (ticks, page_size) = clock_and_pages();
     let mut processes = Vec::new();
@@ -106,13 +107,11 @@ pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sampl
         let (Some(user), Some(system)) = (number(stat.next()), number(stat.next())) else {
             continue;
         };
-        let threads = number(stat.nth(4)).unwrap_or_default();
+        let threads = number(stat.nth(4));
         let Some(start_ticks) = number(stat.nth(1)) else {
             continue;
         };
-        let rss = number(stat.nth(1))
-            .unwrap_or_default()
-            .saturating_mul(page_size);
+        let rss = number(stat.nth(1)).map(|pages| pages.saturating_mul(page_size));
         let id = format!("{pid}:{start_ticks}");
         let io = text(&path, "io");
         let [usage, reads, writes] = rates.delta(
@@ -131,21 +130,17 @@ pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sampl
             start_ticks,
             threads,
             rss,
-            cpu_pct: pct(rates.per_sec(usage), ticks * cpus),
+            cpu_pct: rates.per_sec(usage).map(|usage| pct(usage, ticks * cpus)),
             read_bps: rates.per_sec(reads),
             write_bps: rates.per_sec(writes),
         });
     }
+    // An unknown value ranks below every known one.
+    let cpu = |process: &Process| process.cpu_pct.unwrap_or(-1.0);
     let order = |a: &Process, b: &Process| {
         let by = match options.sort {
-            Sort::Cpu => b
-                .cpu_pct
-                .total_cmp(&a.cpu_pct)
-                .then_with(|| b.rss.cmp(&a.rss)),
-            Sort::Memory => b
-                .rss
-                .cmp(&a.rss)
-                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct)),
+            Sort::Cpu => cpu(b).total_cmp(&cpu(a)).then_with(|| b.rss.cmp(&a.rss)),
+            Sort::Memory => b.rss.cmp(&a.rss).then_with(|| cpu(b).total_cmp(&cpu(a))),
         };
         by.then_with(|| a.pid.cmp(&b.pid))
     };
@@ -159,26 +154,24 @@ pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sampl
         .map(|process| {
             let fds = fs::read_dir(process.path.join("fd"))
                 .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .count();
+                .map(|entries| entries.filter_map(Result::ok).count() as u64);
             let cmd = command_line(&process.path);
             let mut row = row([
                 ("pid", integer(process.pid.into())),
                 ("name", process.name.into()),
-                ("cmd", cmd.into()),
-                ("cpu_pct", process.cpu_pct.into()),
-                ("rss_b", integer(process.rss)),
-                ("threads", integer(process.threads)),
-                ("fds", integer(fds as u64)),
-                ("read_bps", process.read_bps.into()),
-                ("write_bps", process.write_bps.into()),
+                ("cmd", known(cmd)),
+                ("cpu_pct", known(process.cpu_pct)),
+                ("rss_b", count(process.rss)),
+                ("threads", count(process.threads)),
+                ("fds", count(fds)),
+                ("read_bps", known(process.read_bps)),
+                ("write_bps", known(process.write_bps)),
                 (
                     "uptime_s",
-                    (uptime - (process.start_ticks as f64 / ticks))
-                        .max(0.0)
-                        .into(),
+                    known(
+                        uptime
+                            .map(|uptime| (uptime - (process.start_ticks as f64 / ticks)).max(0.0)),
+                    ),
                 ),
             ]);
             entity(&mut row, &process.id);
@@ -187,11 +180,12 @@ pub(super) fn sample(root: &Path, rates: &mut Rates, options: &Options) -> Sampl
         .collect())
 }
 
-fn command_line(path: &Path) -> String {
+/// The command line, empty for a kernel thread, or `None` when it cannot be read.
+fn command_line(path: &Path) -> Option<String> {
     let mut command = Vec::new();
-    if let Ok(file) = fs::File::open(path.join("cmdline")) {
-        let _ = file.take(MAX_CMD).read_to_end(&mut command);
-    }
+    fs::File::open(path.join("cmdline"))
+        .and_then(|file| file.take(MAX_CMD).read_to_end(&mut command))
+        .ok()?;
     while command.last() == Some(&0) {
         command.pop();
     }
@@ -200,7 +194,7 @@ fn command_line(path: &Path) -> String {
             *byte = b' ';
         }
     }
-    String::from_utf8_lossy(&command).into_owned()
+    Some(String::from_utf8_lossy(&command).into_owned())
 }
 
 #[cfg(target_os = "linux")]

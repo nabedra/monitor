@@ -1,11 +1,12 @@
 # Merge this spec into a Pod template with your application container.
+# The nabedra-monitor ConfigMap holds the config under the key monitor.json.
 spec:
   securityContext:
     fsGroup: 65532
   containers:
     - name: nabedra-monitor
       image: ghcr.io/nabedra/monitor:0.1.0
-      args: ["run", "--config", "/config/config.json"]
+      args: ["run", "--config", "/config/monitor.json"]
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -39,6 +40,11 @@ spec:
     - name: monitor-config
       configMap:
         name: nabedra-monitor
+    # Each pod needs its own state: the buffer and its lock belong to one monitor, so pods
+    # must never share this volume. An emptyDir survives container restarts within the
+    # pod. It is deleted with the pod: when the pod is replaced (a rollout, an eviction, a
+    # node failure), rows still buffered and not yet written are lost, and the counters in
+    # "status" start again from zero.
     - name: monitor-state
-      persistentVolumeClaim:
-        claimName: nabedra-monitor
+      emptyDir:
+        sizeLimit: 128Mi

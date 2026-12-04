@@ -2,7 +2,7 @@
 containers:
   - name: nabedra-monitor
     image: ghcr.io/nabedra/monitor:0.1.0
-    args: ["run", "--config", "/config/config.json"]
+    args: ["run", "--config", "/config/monitor.json"]
     env:
       - name: NABEDRA_TOKEN
         secretRef: nabedra-token
@@ -19,7 +19,10 @@ volumes:
     storageType: AzureFile
     storageName: monitor-config
     mountOptions: "ro"
+  # Each replica needs its own state: the buffer and its lock belong to one monitor, so
+  # replicas must never share a file share here. EmptyDir storage belongs to one replica
+  # and survives its container restarts. It is deleted with the replica: when the replica
+  # is replaced (a new revision, scaling in, a move to another node), rows still buffered
+  # and not yet written are lost, and the counters in "status" start again from zero.
   - name: monitor-state
-    storageType: AzureFile
-    storageName: monitor-state
-    mountOptions: "uid=65532,gid=65532,dir_mode=0700,file_mode=0600"
+    storageType: EmptyDir

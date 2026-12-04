@@ -167,17 +167,21 @@ impl Probe {
                 Ok(_) => "unexpected HTTP status",
                 Err(error) => error,
             };
+            // A TCP check has no HTTP status, and a failed request got none. The days are
+            // known only when an HTTPS certificate was read.
+            let status = result.ok().filter(|status| *status != 0).map(i64::from);
+            let days = (days >= 0).then_some(days);
             let mut row = row([
                 ("name", target.name.as_str().into()),
                 ("kind", kind.into()),
                 ("target", target.label.as_str().into()),
                 ("up", checked.into()),
-                ("status", i64::from(result.unwrap_or_default()).into()),
+                ("status", known(status)),
                 (
                     "latency_ms",
                     (start.elapsed().as_secs_f64() * 1_000.0).into(),
                 ),
-                ("cert_days_left", days.max(0).into()),
+                ("cert_days_left", known(days)),
                 ("error", error.into()),
             ]);
             entity(&mut row, &target.name);
@@ -498,7 +502,7 @@ impl ExecOptions {
                 name: name.clone(),
                 ty: *ty,
                 unit: "",
-                default_on: true,
+                identity: false,
             })
             .collect()
     }
@@ -691,5 +695,5 @@ fn run_command(options: &ExecOptions) -> Result<Vec<u8>, String> {
 
 #[cfg(not(target_os = "linux"))]
 fn run_command(_: &ExecOptions) -> Result<Vec<u8>, String> {
-    Err("exec collector requires Linux".to_owned())
+    Err("exec requires Linux".to_owned())
 }

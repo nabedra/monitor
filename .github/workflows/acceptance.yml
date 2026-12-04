@@ -44,7 +44,7 @@ jobs:
       - name: Build monitor and published production database
         run: |
           cargo build --locked --release --target x86_64-unknown-linux-musl --timings
-          cargo install nabedra-database --version '=0.4.0' --no-default-features --features olap,s3 --locked --root "$RUNNER_TEMP/database" --timings
+          cargo install nabedra-database --version '=0.5.1' --no-default-features --features olap,s3 --locked --root "$RUNNER_TEMP/database" --timings
           "$RUNNER_TEMP/database/bin/nabedra-db" --version
           mkdir -p acceptance-bin
           cp target/x86_64-unknown-linux-musl/release/nabedra-monitor acceptance-bin/
@@ -76,7 +76,7 @@ jobs:
           path: acceptance-bin
       - run: chmod +x acceptance-bin/*
       - run: python3 -m pip install 'boto3==1.42.8'
-      - name: Full CLI rows, registry, persisted server restart
+      - name: Full CLI journey, one shared table, daemon clock, table drop recovery, persisted server restart
         run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode journey --out evidence/journey
       - name: Accelerated real daemon and resource smoke
         run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode sustain --duration 15 --accelerated --out evidence/smoke
@@ -103,7 +103,7 @@ jobs:
           path: acceptance-bin
       - run: chmod +x acceptance-bin/*
       - run: python3 -m pip install 'boto3==1.42.8'
-      - name: Offered versus achieved 10, 50 and 200 host load, empty and 10k-row shards
+      - name: Offered versus achieved 10, 50 and 200 host load on one shared table, empty and past 100k rows
         run: python3 bench/fixture.py --database-binary acceptance-bin/nabedra-db --monitor-binary acceptance-bin/nabedra-monitor --mode fleet --duration 120 --out evidence/fleet
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
