@@ -209,7 +209,8 @@ impl Client {
 }
 
 fn definitive(error: &Error) -> bool {
-    error.rejected(400, "validation_error") || error.rejected(413, "limit_exceeded")
+    error.rejected(400, "validation_error")
+        || (error.rejected(413, "limit_exceeded") && !super::CAPACITY.contains(&error.message()))
 }
 
 fn check_identity(descriptor: &Descriptor, spec: &TableSpec) -> Result<()> {

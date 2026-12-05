@@ -1,7 +1,7 @@
 # Merge the container and volumes into properties.template in Container Apps.
 containers:
   - name: nabedra-monitor
-    image: ghcr.io/nabedra/monitor:0.1.0
+    image: ghcr.io/nabedra/monitor:0.2.0
     args: ["run", "--config", "/config/monitor.json"]
     env:
       - name: NABEDRA_TOKEN

@@ -5,7 +5,7 @@ spec:
     fsGroup: 65532
   containers:
     - name: nabedra-monitor
-      image: ghcr.io/nabedra/monitor:0.1.0
+      image: ghcr.io/nabedra/monitor:0.2.0
       args: ["run", "--config", "/config/monitor.json"]
       securityContext:
         runAsNonRoot: true

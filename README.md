@@ -240,7 +240,7 @@ The monitor then reads the host's `/proc` and `/sys` under `/host`, and measures
 
 | Monitor | Nabedra Database | Evidence |
 | --- | --- | --- |
-| 0.1.0 development | 0.5.1 | Checked against a local debug build with a RustFS object store. The systemd commands and a release-build fleet run are not yet verified. |
+| 0.2.0 development | 0.5.1 | Checked against a local debug build with a RustFS object store. The systemd commands and a release-build fleet run are not yet verified. |
 
 The wire client uses `POST /v1/operations`. The single-table layout depends on the OLAP engine's nullable columns and `table.add_column`. The 0.5.1 check covered creating a table with nullable columns, adding columns to an existing table, refusing conflicting tables, preparing a dropped table again, idempotent replay, 110,000 and 300,000 rows in one table, and one request per table per tick. Nabedra Database 0.5.1 does not report its version, so `doctor` prints no version line for it. If a server does report a version, `doctor` prints it and says when it is not 0.5.1.
 
