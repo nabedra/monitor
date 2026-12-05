@@ -1,0 +1,19 @@
+{
+  "target": {
+    "url": "http://127.0.0.1:8000",
+    "token": "${NABEDRA_TOKEN}",
+    "table": "monitor"
+  },
+  "name": "api-eu-1",
+  "preset": "standard",
+  "every": "1m",
+  "collect": {
+    "cpu": { "every": "10s" },
+    "process": { "top": 10 }
+  },
+  "rename": { "cpu_user_pct": "cpu_usage" },
+  "labels": {
+    "env": "prod",
+    "service": "api"
+  }
+}

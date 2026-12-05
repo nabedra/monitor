@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One isolated production OLAP server, TLS and pinned local RustFS; no AWS access."""
+"""One isolated production OLAP server (database 0.5.1), TLS and pinned local RustFS; no AWS access."""
 import argparse
 import contextlib
 import json
@@ -54,6 +54,10 @@ def main():
     parser.add_argument("--duration", type=float, default=1800)
     parser.add_argument("--out", required=True)
     parser.add_argument("--accelerated", action="store_true")
+    parser.add_argument("--max-p99-ms", type=float, default=None,
+                        help="fleet: fail when the 99th-percentile whole-push latency exceeds this (unset: latency is not judged)")
+    parser.add_argument("--plain-http", action="store_true",
+                        help="serve loopback HTTP without TLS (the default exercises TLS with a private CA)")
     args = parser.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -80,9 +84,10 @@ def main():
     os.chmod(key, 0o600)
     os.chmod(ca_key, 0o600)
     version = subprocess.run([args.database_binary,"--version"],check=True,text=True,capture_output=True).stdout.strip()
-    require(version == "nabedra-db 0.4.0 olap",f"expected production OLAP 0.4.0, got {version}")
-    fixture_record = dict(database_version="0.4.0", rustfs_image=RUSTFS_IMAGE,
-        server_url=f"https://127.0.0.1:{db_port}", s3_endpoint=endpoint,
+    require(version == "nabedra-db 0.5.1 olap",f"expected production OLAP 0.5.1, got {version}")
+    scheme = "http" if args.plain_http else "https"
+    fixture_record = dict(database_version="0.5.1", rustfs_image=RUSTFS_IMAGE,
+        server_url=f"{scheme}://127.0.0.1:{db_port}", s3_endpoint=endpoint,
         cpu_count=os.cpu_count(), network="same hosted runner, loopback", storage="ephemeral local RustFS",
         database_binary=str(Path(args.database_binary).resolve()), database_cli_version=version)
     write(out / "fixture.json",fixture_record)
@@ -132,8 +137,10 @@ def main():
             NABEDRA_S3_BUCKET=bucket,NABEDRA_S3_PREFIX="monitor/",NABEDRA_TOKEN=token)
         log = stack.enter_context((out / "database.log").open("ab"))
         command = [str(Path(args.database_binary).resolve()),"serve","--host","127.0.0.1","--port",str(db_port),
-                   "--workers","2","--tls-cert",str(cert),"--tls-key",str(key)]
-        connection = argparse.Namespace(url=fixture_record["server_url"],ca=str(ca),compat_ca=False,
+                   "--workers","2"]
+        if not args.plain_http:
+            command += ["--tls-cert",str(cert),"--tls-key",str(key)]
+        connection = argparse.Namespace(url=fixture_record["server_url"],ca=None if args.plain_http else str(ca),compat_ca=False,
                                         token_env="MONITOR_TEST_TOKEN",database=None)
         os.environ["MONITOR_TEST_TOKEN"] = token
         api = API(connection)
@@ -147,10 +154,14 @@ def main():
         process = start()
         target_out = out / args.mode
         run = [sys.executable,str(Path(__file__).with_name("monitor.py")),args.mode,
-            "--binary",str(Path(args.monitor_binary).resolve()),"--url",connection.url,"--ca",str(ca),
+            "--binary",str(Path(args.monitor_binary).resolve()),"--url",connection.url,
             "--out",str(target_out),"--duration",str(args.duration)]
+        if not args.plain_http:
+            run += ["--ca",str(ca)]
         if args.accelerated:
             run.append("--accelerated")
+        if args.max_p99_ms is not None:
+            run += ["--max-p99-ms",str(args.max_p99_ms)]
         subprocess.run(run,check=True)
         if args.mode == "journey":
             replay_table = api.create("restart_replay", {"id":"utf8","value":"int64"})
@@ -159,12 +170,12 @@ def main():
             decision = api.send(envelope)
             stop(process)
             # Reopen the same persistent database on a fresh loopback endpoint.
-            # Released 0.4.0 requires an explicit cold-start fence for this
-            # standalone runtime after the prior process has fully stopped.
+            # Database 0.5.1 needs an explicit cold-start fence for this standalone
+            # runtime after the prior process has fully stopped.
             db_port = port()
             command[command.index("--port") + 1] = str(db_port)
             command.append("--cold-start")
-            connection.url = f"https://127.0.0.1:{db_port}"
+            connection.url = f"{scheme}://127.0.0.1:{db_port}"
             api = API(connection)
             fixture_record["restart_url"] = connection.url
             write(out / "fixture.json",fixture_record)
@@ -172,12 +183,12 @@ def main():
             require(api.send(envelope) == decision,"restart changed persisted replay decision")
             require(int(api.query(replay_id,count=True)) == 1,"restart replay duplicated stored row")
             report = json.loads((target_out / "report.json").read_text())
-            for record in report["registry"]:
-                descriptor = api.op("table.describe",{"name":record["name"]})
-                require(descriptor["id"] == record["id"],"restart changed shard identity")
-                require(int(api.query(record["id"],count=True)) == report["stored_counts"][record["name"]],
+            for name, record in report["tables"].items():
+                descriptor = api.op("table.describe",{"name":name})
+                require(descriptor["id"] == record["id"],"restart changed table identity")
+                require(int(api.query(record["id"],count=True)) == record["rows"],
                         "server restart changed stored count")
-            report["server_restart_preserved_counts_and_registry"] = True
+            report["server_restart_preserved_tables_and_counts"] = True
             report["server_restart_replay_exactly_once"] = True
             report["server_restart_mode"] = "cold-start fence after complete shutdown, same S3 namespace"
             write(target_out / "report.json",report)

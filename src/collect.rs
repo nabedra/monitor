@@ -1,4 +1,4 @@
-//! Linux collectors return typed fields before table mapping, labels and timestamps.
+//! Linux samplers return typed metrics per category before table mapping, labels and timestamps.
 
 mod cgroup;
 mod devices;
@@ -72,59 +72,114 @@ impl Source {
                 Self::Exec(probe::ExecOptions::parse(config)?),
                 &["command", "columns", "timeout", "format"][..],
             ),
-            _ => return Err(format!("unknown collector {name}")),
+            _ => return Err(format!("unknown category \"{name}\"")),
         };
         for key in config.keys() {
-            if !keys.contains(&key.as_str())
-                && !["interval", "fields", "rename", "table", "aggregate"].contains(&key.as_str())
-            {
-                return Err(format!("unknown {name} option {key}"));
+            if !keys.contains(&key.as_str()) {
+                return Err(format!("unknown key \"{key}\" in \"collect.{name}\""));
             }
         }
         Ok(source)
     }
+}
 
-    fn fields(&self) -> Vec<FieldSpec> {
-        let catalog = match self {
-            Self::Cpu(_) => host::CPU,
-            Self::Memory => host::MEMORY,
-            Self::Pressure => host::PRESSURE,
-            Self::System => host::SYSTEM,
-            Self::Disk(_) => devices::DISK,
-            Self::Fs(_) => devices::FS,
-            Self::Net(_) => devices::NET,
-            Self::Tcp => devices::TCP,
-            Self::Cgroup(_) => cgroup::FIELDS,
-            Self::Process(_) => process::FIELDS,
-            Self::Check(_) => probe::CHECK,
-            Self::Exec(options) => return options.fields(),
-        };
-        let mut fields = catalog
-            .iter()
-            .map(|(name, ty, unit)| FieldSpec {
-                name: (*name).to_owned(),
-                ty: *ty,
-                unit,
-                default_on: true,
-            })
-            .collect::<Vec<_>>();
-        if matches!(self, Self::Cpu(true)) {
-            fields.insert(
-                0,
-                FieldSpec {
-                    name: "core".to_owned(),
-                    ty: UTF8,
-                    unit: "",
-                    default_on: true,
-                },
-            );
-        }
-        fields
+const AGENT: &[(&str, ColumnType, &str)] = &[
+    ("rows_sent", INT, "rows"),
+    ("rows_dropped", INT, "rows"),
+    ("buffered_b", INT, "bytes"),
+    ("send_ms", INT, "ms"),
+    ("errors", INT, "count"),
+    ("rss_b", INT, "bytes"),
+    ("cpu_pct", FLOAT, "pct"),
+];
+
+/// The metric that tells rows of one category apart within a tick.
+fn identity(category: &str) -> Option<&'static str> {
+    match category {
+        "cpu" => Some("core"),
+        "disk" => Some("device"),
+        "fs" => Some("mount"),
+        "net" => Some("interface"),
+        "cgroup" => Some("path"),
+        "process" => Some("pid"),
+        "check" => Some("name"),
+        _ => None,
     }
 }
 
-pub fn fields(name: &str, config: &Row) -> Result<Vec<FieldSpec>, String> {
-    Ok(Source::parse(name, config)?.fields())
+/// The metrics a category writes with default options, without the category prefix.
+/// `exec` has none until a config declares its columns.
+pub fn catalogue(category: &str) -> Vec<FieldSpec> {
+    let catalog = match category {
+        "cpu" => host::CPU,
+        "memory" => host::MEMORY,
+        "pressure" => host::PRESSURE,
+        "system" => host::SYSTEM,
+        "disk" => devices::DISK,
+        "fs" => devices::FS,
+        "net" => devices::NET,
+        "tcp" => devices::TCP,
+        "cgroup" => cgroup::FIELDS,
+        "process" => process::FIELDS,
+        "check" => probe::CHECK,
+        "agent" => AGENT,
+        _ => &[],
+    };
+    let identity = identity(category);
+    catalog
+        .iter()
+        .map(|(name, ty, unit)| FieldSpec {
+            name: (*name).to_owned(),
+            ty: *ty,
+            unit,
+            identity: identity == Some(*name),
+        })
+        .collect()
+}
+
+/// Metrics that a category writes only with an option, with the option's name.
+pub fn optional(category: &str) -> Vec<(FieldSpec, &'static str)> {
+    match category {
+        "cpu" => vec![(core(), "per_core")],
+        _ => Vec::new(),
+    }
+}
+
+/// Metrics that `per_core` writes only on the whole-host row of a category: empty on the
+/// per-core rows.
+pub fn host_only(category: &str) -> &'static [&'static str] {
+    match category {
+        "cpu" => host::HOST_ONLY,
+        _ => &[],
+    }
+}
+
+fn core() -> FieldSpec {
+    FieldSpec {
+        name: "core".to_owned(),
+        ty: UTF8,
+        unit: "",
+        identity: true,
+    }
+}
+
+/// The metrics a category writes with these options, without the category prefix.
+pub fn fields(category: &str, config: &Row) -> Result<Vec<FieldSpec>, String> {
+    if category == "agent" {
+        if let Some(key) = config.keys().next() {
+            return Err(format!("unknown key \"{key}\" in \"collect.agent\""));
+        }
+        return Ok(catalogue(category));
+    }
+    Ok(match Source::parse(category, config)? {
+        Source::Exec(options) => options.fields(),
+        Source::Cpu(true) => {
+            let mut fields = catalogue(category);
+            fields.insert(0, core());
+            fields
+        }
+        _ => catalogue(category),
+    })
 }
 
 pub struct Collector {
@@ -132,23 +187,16 @@ pub struct Collector {
     root: PathBuf,
     rates: Rates,
     probe: probe::Probe,
-    fills: Row,
 }
 
 impl Collector {
     pub fn new(name: &str, config: &Row, root: &Path) -> Result<Self, String> {
         let source = Source::parse(name, config)?;
-        let fills = source
-            .fields()
-            .into_iter()
-            .map(|field| (field.name, fill(field.ty)))
-            .collect();
         Ok(Self {
             source,
             root: root.to_path_buf(),
             rates: Rates::default(),
             probe: probe::Probe::default(),
-            fills,
         })
     }
 
@@ -171,23 +219,11 @@ impl Collector {
             Source::Exec(options) => probe::exec(options),
         }?;
         rates.finish();
+        // A metric that could not be read is left out of the row, so it reads back as null.
         for row in &mut rows {
-            for (name, value) in &self.fills {
-                if !row.contains_key(name) {
-                    row.insert(name.clone(), value.clone());
-                }
-            }
+            row.retain(|_, value| !value.is_null());
         }
         Ok(rows)
-    }
-}
-
-fn fill(ty: ColumnType) -> Value {
-    match ty {
-        ColumnType::Utf8 => "".into(),
-        ColumnType::Int64 => 0.into(),
-        ColumnType::Float64 => 0.0.into(),
-        ColumnType::Bool => false.into(),
     }
 }
 
@@ -315,14 +351,18 @@ impl Rates {
         self.current.clear();
     }
 
-    fn delta<const N: usize>(&mut self, key: &str, values: [Option<u64>; N]) -> [u64; N] {
-        let mut delta = [0; N];
+    /// How much each counter grew since the previous sample of `key`. A counter has no
+    /// delta (`None`) when it cannot be read now or could not be read then, when `key` was
+    /// not sampled last time (the first sample, a device or process that just appeared),
+    /// or when it went backwards because the counter was reset.
+    fn delta<const N: usize>(&mut self, key: &str, values: [Option<u64>; N]) -> [Option<u64>; N] {
+        let mut delta = [None; N];
         if self.seconds > 0.0
             && let Some(previous) = self.previous.get(key)
         {
             for ((delta, value), previous) in delta.iter_mut().zip(values).zip(previous) {
                 if let (Some(value), Some(previous)) = (value, previous) {
-                    *delta = value.saturating_sub(*previous);
+                    *delta = value.checked_sub(*previous);
                 }
             }
         }
@@ -330,8 +370,9 @@ impl Rates {
         delta
     }
 
-    fn per_sec(&self, delta: u64) -> f64 {
-        divide(delta as f64, self.seconds)
+    /// A delta per second, unknown when the delta is.
+    fn per_sec(&self, delta: Option<u64>) -> Option<f64> {
+        delta.map(|delta| divide(delta as f64, self.seconds))
     }
 
     fn finish(&mut self) {
@@ -342,6 +383,11 @@ impl Rates {
 
 fn text(root: &Path, file: &str) -> String {
     fs::read_to_string(root.join(file)).unwrap_or_default()
+}
+
+/// A file's contents, or `None` when it cannot be read.
+fn read(root: &Path, file: &str) -> Option<String> {
+    fs::read_to_string(root.join(file)).ok()
 }
 
 fn required(root: &Path, file: &str) -> Result<String, String> {
@@ -388,6 +434,23 @@ fn divide(numerator: f64, denominator: f64) -> f64 {
 
 fn pct(numerator: f64, denominator: f64) -> f64 {
     (100.0 * divide(numerator, denominator)).clamp(0.0, 100.0)
+}
+
+/// A percentage of a known, nonzero whole. Unknown when either part is unknown or the
+/// whole is zero, since then there is nothing to take a share of.
+fn share(numerator: Option<f64>, denominator: Option<f64>) -> Option<f64> {
+    let (numerator, denominator) = (numerator?, denominator?);
+    (denominator > 0.0).then(|| pct(numerator, denominator))
+}
+
+/// A metric that may be unknown. An unknown one is left out of the row.
+fn known<T: Into<Value>>(value: Option<T>) -> Value {
+    value.map_or(Value::Null, Into::into)
+}
+
+/// An integer metric that may be unknown.
+fn count(value: Option<u64>) -> Value {
+    value.map_or(Value::Null, integer)
 }
 
 fn row(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Row {

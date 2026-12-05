@@ -1,7 +1,8 @@
-use crate::Result;
+use crate::model::{self, TablePlan};
+use crate::{Result, collect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,59 +12,70 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-pub const MANAGED_CONFIG: &str = "/etc/nabedra-monitor/config.json";
+pub const MANAGED_CONFIG: &str = "/etc/nabedra-monitor/monitor.json";
 pub const MANAGED_TOKEN: &str = "/etc/nabedra-monitor/token";
 pub const STATE_DIR: &str = "/var/lib/nabedra-monitor";
-pub const COLLECTORS: &[&str] = &[
+pub const DEFAULT_TABLE: &str = "monitor";
+pub const DEFAULT_EVERY: &str = "1m";
+/// The smallest `buffer.max_disk`. The buffer's own files take a fixed 36 KiB with 4 KiB
+/// filesystem blocks; 1 MiB leaves room for about 200 small batches, or about 25 ticks
+/// of the full preset.
+pub const MIN_BUFFER: u64 = 1024 * 1024;
+pub const CATEGORIES: &[&str] = &[
     "cpu", "memory", "pressure", "system", "disk", "fs", "net", "tcp", "cgroup", "process",
     "check", "exec", "agent",
 ];
+/// Columns every row carries. `name` is present only when the config sets it.
+pub const FIXED_COLUMNS: &[&str] = &["id", "ts", "host", "category", "name"];
+pub const CLOUD_LABELS: &[&str] = &["instance_id", "cloud_region", "cloud_zone", "instance_type"];
+const NAME_RULE: &str = "a column name matching [A-Za-z_][A-Za-z0-9_]{0,63}";
 
+/// The config file as written. Absent keys stay absent when a command rewrites the file.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "version")]
-    pub version: u8,
-    pub target: TargetSpec,
-    #[serde(default)]
-    pub preset: Preset,
-    #[serde(default = "default_host")]
-    pub host: String,
-    #[serde(default)]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default = "yes")]
-    pub cloud_labels: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interval: Option<String>,
-    #[serde(default = "default_flush")]
-    pub flush: String,
-    #[serde(default)]
-    pub aggregate: Option<AggregateSetting>,
-    #[serde(default)]
-    pub tables: Tables,
-    #[serde(default)]
-    pub collectors: BTreeMap<String, Value>,
-    #[serde(default)]
+    pub version: Option<u8>,
+    pub target: TargetSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Preset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collect: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rename: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_labels: Option<bool>,
+    #[serde(default, skip_serializing_if = "Buffer::is_empty")]
     pub buffer: Buffer,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetSpec {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<Uuid>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetConfig {
     pub url: String,
     pub database: Option<String>,
@@ -71,7 +83,7 @@ pub struct TargetConfig {
     pub ca_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
     Minimal,
@@ -81,16 +93,9 @@ pub enum Preset {
 }
 
 impl Preset {
-    fn seconds(self) -> u64 {
-        match self {
-            Self::Minimal => 60,
-            Self::Standard => 30,
-            Self::Full => 10,
-        }
-    }
-
-    fn enables(self, name: &str) -> bool {
-        match name {
+    /// Whether the preset turns a category on. `check` and `exec` are never in a preset.
+    pub fn enables(self, category: &str) -> bool {
+        match category {
             "cpu" | "memory" | "pressure" | "system" | "fs" => true,
             "disk" | "net" | "agent" => self != Self::Minimal,
             "tcp" | "cgroup" | "process" => self == Self::Full,
@@ -99,273 +104,269 @@ impl Preset {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tables {
-    #[serde(default = "default_prefix")]
-    pub prefix: String,
-    #[serde(default)]
-    pub shard: Shard,
-    #[serde(default = "default_retention")]
-    pub retention: String,
-    #[serde(default)]
-    pub buckets: Vec<String>,
-}
-
-impl Default for Tables {
-    fn default() -> Self {
-        Self {
-            prefix: default_prefix(),
-            shard: Shard::Day,
-            retention: default_retention(),
-            buckets: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Shard {
-    Hour,
-    #[default]
-    Day,
-    Week,
-    Month,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Buffer {
-    #[serde(default = "default_buffer")]
-    pub max_disk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<Uuid>,
 }
 
-impl Default for Buffer {
-    fn default() -> Self {
-        Self {
-            max_disk: default_buffer(),
-            epoch: None,
-        }
+impl Buffer {
+    fn is_empty(&self) -> bool {
+        self.max_disk.is_none() && self.epoch.is_none()
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum AggregateSetting {
-    Disabled(bool),
-    Stats(Aggregate),
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Aggregate {
-    pub stats: Vec<Stat>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Stat {
-    Min,
-    Max,
-    Avg,
-    Sum,
-}
-
-impl Stat {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::Avg => "avg",
-            Self::Sum => "sum",
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CollectorConfig {
-    pub name: String,
+/// One category after defaults: whether it runs, how often, and where its rows go.
+#[derive(Clone, Debug)]
+pub struct Category {
+    pub name: &'static str,
     pub enabled: bool,
-    pub interval: Duration,
-    pub fields: Option<Vec<String>>,
-    pub rename: BTreeMap<String, String>,
-    pub table: Option<String>,
-    pub stats: Vec<Stat>,
+    pub every: Duration,
+    pub table: String,
+    /// Default column names to keep. Identity columns are always kept.
+    pub only: Option<Vec<String>>,
+    /// Category-specific options (`per_core`, `include`, `top`, ...).
     pub options: Map<String, Value>,
 }
 
+/// A validated config with defaults applied. Target credentials are resolved separately
+/// with [`Config::target_config`], so inspection commands work without a token.
 #[derive(Clone)]
 pub struct Settings {
     pub raw: Config,
-    pub target: TargetConfig,
-    pub collectors: Vec<CollectorConfig>,
-    pub flush: Duration,
-    pub retention: Duration,
-    pub buckets: Vec<(String, i64)>,
+    pub every: Duration,
+    pub categories: Vec<Category>,
+    pub tables: Vec<TablePlan>,
     pub max_disk: u64,
 }
 
-fn yes() -> bool {
-    true
-}
-fn version() -> u8 {
-    1
-}
-fn default_host() -> String {
-    "auto".into()
-}
-fn default_flush() -> String {
-    "60s".into()
-}
-fn default_prefix() -> String {
-    "mon_".into()
-}
-fn default_retention() -> String {
-    "14d".into()
-}
-fn default_buffer() -> String {
-    "64MiB".into()
+impl Settings {
+    pub fn category(&self, name: &str) -> Option<&Category> {
+        self.categories
+            .iter()
+            .find(|category| category.name == name)
+    }
 }
 
 impl Config {
-    pub fn new(target: TargetSpec, preset: Preset) -> Self {
+    pub fn new(target: TargetSpec) -> Self {
         Self {
-            version: version(),
+            version: None,
             target,
-            preset,
-            host: default_host(),
+            name: None,
+            preset: None,
+            every: None,
+            collect: BTreeMap::new(),
+            rename: BTreeMap::new(),
+            host: None,
             labels: BTreeMap::new(),
-            cloud_labels: true,
-            interval: None,
-            flush: default_flush(),
-            aggregate: None,
-            tables: Tables::default(),
-            collectors: BTreeMap::new(),
+            cloud_labels: None,
             buffer: Buffer::default(),
         }
     }
 
+    pub fn host(&self) -> &str {
+        self.host.as_deref().unwrap_or("auto")
+    }
+
+    pub fn cloud_labels(&self) -> bool {
+        self.cloud_labels.unwrap_or(true)
+    }
+
+    pub fn table(&self) -> &str {
+        self.target.table.as_deref().unwrap_or(DEFAULT_TABLE)
+    }
+
+    /// Validate everything except the target credentials and apply defaults.
+    /// Errors start with the config file name and never contain a config value.
     pub fn settings(self, source: &Path) -> Result<Settings> {
-        if self.version != 1 {
-            return Err("unsupported config version".into());
+        let file = file_label(source);
+        let fail = |message: String| format!("{file}: {message}");
+        check_shape(&serde_json::to_value(&self)?).map_err(fail)?;
+        self.layout().map_err(|message| fail(message).into())
+    }
+
+    fn layout(self) -> std::result::Result<Settings, String> {
+        if let Some(host) = &self.host
+            && (host.trim().is_empty() || host.len() > 255)
+        {
+            return Err("\"host\" must contain 1 to 255 bytes".into());
         }
-        if self.host.trim().is_empty() || self.host.len() > 255 {
-            return Err("host must contain 1 to 255 bytes".into());
+        if let Some(name) = &self.name
+            && (name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control))
+        {
+            return Err("\"name\" must contain 1 to 255 bytes without control characters".into());
         }
-        if !self.tables.prefix.is_empty() && !valid_name(&self.tables.prefix) {
-            return Err("invalid table prefix".into());
-        }
-        if self.tables.prefix.len() > 32 {
-            return Err("table prefix must be at most 32 bytes".into());
+        if !valid_name(self.table()) {
+            return Err(format!("\"target.table\" must be {}", table_rule()));
         }
         for (name, value) in &self.labels {
-            if !valid_name(name) || ["id", "ts", "host", "__entity"].contains(&name.as_str()) {
-                return Err(format!("invalid label name: {name}").into());
+            if !valid_name(name) {
+                return Err(format!("\"labels.{name}\" must be {NAME_RULE}"));
+            }
+            if FIXED_COLUMNS.contains(&name.as_str()) {
+                return Err(format!("\"labels.{name}\" uses a reserved column name"));
             }
             if value.len() > 1_024 {
-                return Err(format!("label {name} exceeds 1024 bytes").into());
+                return Err(format!("\"labels.{name}\" must be at most 1024 bytes"));
             }
         }
-        for name in self.collectors.keys() {
-            if !COLLECTORS.contains(&name.as_str()) {
-                return Err(format!("unknown collector: {name}").into());
+        for (column, renamed) in &self.rename {
+            if !valid_name(renamed) {
+                return Err(format!("\"rename.{column}\" must be {NAME_RULE}"));
             }
         }
-        let flush = duration(&self.flush, false)?;
-        let retention = duration(&self.tables.retention, true)?;
-        let max_disk = size(&self.buffer.max_disk)?;
-        let default_interval = self
-            .interval
+        let every = duration(self.every.as_deref().unwrap_or(DEFAULT_EVERY))
+            .map_err(|_| duration_error("every"))?;
+        let max_disk = self
+            .buffer
+            .max_disk
             .as_deref()
-            .map(|value| duration(value, false))
-            .transpose()?
-            .unwrap_or(Duration::from_secs(self.preset.seconds()));
-        let default_stats = stats(self.aggregate.as_ref())?;
-        let mut buckets = Vec::new();
-        for bucket in &self.tables.buckets {
-            let span = duration(bucket, false)?;
-            if buckets.iter().any(|(name, _)| name == bucket) {
-                return Err(format!("duplicate bucket: {bucket}").into());
-            }
-            buckets.push((bucket.clone(), i64::try_from(span.as_millis())?));
+            .map_or(Ok(64 * 1024 * 1024), size)
+            .map_err(|_| "\"buffer.max_disk\" must be a positive size such as \"64MiB\"")?;
+        if max_disk < MIN_BUFFER {
+            return Err(
+                "\"buffer.max_disk\" must be at least \"1MiB\": the buffer's own files take \
+                 about 36 KiB of it, and the rest must hold a useful number of batches"
+                    .into(),
+            );
         }
-        let mut collectors = Vec::new();
-        for name in COLLECTORS {
-            let (enabled, mut options) = match self.collectors.get(*name) {
-                None => (self.preset.enables(name), Map::new()),
-                Some(Value::Bool(false)) => (false, Map::new()),
-                Some(Value::Object(options)) => (true, options.clone()),
-                _ => return Err(format!("collector {name} must be false or an object").into()),
+        let preset = self.preset.unwrap_or_default();
+        let mut categories = Vec::new();
+        for name in CATEGORIES {
+            let (enabled, mut options) = match self.collect.get(*name) {
+                None => (preset.enables(name), Map::new()),
+                Some(Value::Bool(enabled)) => (*enabled, Map::new()),
+                // An object turns the category on unless it says "enabled": false, which
+                // keeps its settings for a later "enable".
+                Some(Value::Object(options)) => {
+                    let mut options = options.clone();
+                    let enabled = options
+                        .remove("enabled")
+                        .is_none_or(|enabled| enabled != Value::Bool(false));
+                    (enabled, options)
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "\"collect.{name}\" must be true, false or an object"
+                    ));
+                }
             };
-            let default = match *name {
-                "system" => Duration::from_secs(300),
-                "agent" => flush,
-                _ => default_interval,
+            let every = match options.remove("every") {
+                Some(Value::String(value)) => duration(&value)
+                    .map_err(|_| duration_error(&format!("collect.{name}.every")))?,
+                _ => every,
             };
-            let interval = take::<String>(&mut options, "interval")?
-                .map(|value| duration(&value, false))
-                .transpose()?
-                .unwrap_or(default);
-            let fields = match options.remove("fields") {
+            let table = match options.remove("table") {
+                Some(Value::String(table)) if valid_name(&table) => table,
+                Some(_) => {
+                    return Err(format!("\"collect.{name}.table\" must be {}", table_rule()));
+                }
+                None => self.table().to_owned(),
+            };
+            let only = match options.remove("only") {
+                Some(value) => Some(
+                    serde_json::from_value::<Vec<String>>(value)
+                        .ok()
+                        .filter(|only| !only.is_empty())
+                        .ok_or_else(|| {
+                            format!("\"collect.{name}.only\" must be a nonempty array of columns")
+                        })?,
+                ),
                 None => None,
-                Some(Value::String(value)) if value == "*" => Some(vec!["*".into()]),
-                Some(value @ Value::Array(_)) => Some(serde_json::from_value(value)?),
-                _ => return Err(format!("collector {name} fields must be a list or \"*\"").into()),
             };
-            let rename = take(&mut options, "rename")?.unwrap_or_default();
-            let table = take::<String>(&mut options, "table")?;
-            if let Some(table) = &table
-                && !valid_name(table)
-            {
-                return Err(format!("invalid table name: {table}").into());
-            }
-            let aggregate: Option<AggregateSetting> = take(&mut options, "aggregate")?;
-            let stats = if let Some(aggregate) = &aggregate {
-                stats(Some(aggregate))?
-            } else {
-                default_stats.clone()
-            };
-            if *name == "cpu" && self.preset == Preset::Full {
+            if *name == "cpu" && preset == Preset::Full {
                 options.entry("per_core").or_insert(Value::Bool(true));
             }
-            collectors.push(CollectorConfig {
-                name: (*name).into(),
+            // A category that is off is checked for shape only (above), so a disabled
+            // check or exec may be incomplete.
+            if enabled {
+                collect::fields(name, &options).map_err(|error| {
+                    if error.starts_with("unknown key") {
+                        error
+                    } else {
+                        format!("\"collect.{name}\": {error}")
+                    }
+                })?;
+            }
+            categories.push(Category {
+                name,
                 enabled,
-                interval,
-                fields,
-                rename,
+                every,
                 table,
-                stats,
+                only,
                 options,
             });
         }
-        let target = self.target.resolve(source)?;
+        let known = model::known_columns(&self, &categories);
+        if let Some(column) = self.rename.keys().find(|column| !known.contains(*column)) {
+            return Err(format!(
+                "\"rename.{column}\" does not name a column. Run \"nabedra-monitor metrics\" to list them"
+            ));
+        }
+        let tables = model::plan(&self, &categories)?;
         Ok(Settings {
             raw: self,
-            target,
-            collectors,
-            flush,
-            retention,
-            buckets,
+            every,
+            categories,
+            tables,
             max_disk,
         })
     }
 
-    pub fn collector_options(&mut self, name: &str) -> Result<&mut Map<String, Value>> {
-        if !COLLECTORS.contains(&name) {
-            return Err(format!("unknown collector: {name}").into());
-        }
-        let value = self
-            .collectors
-            .entry(name.into())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !value.is_object() {
-            *value = Value::Object(Map::new());
-        }
-        Ok(value.as_object_mut().expect("collector is an object"))
+    /// Resolve the target URL, token and CA file. Errors never contain the token.
+    /// When only the token is unavailable, the error is a [`TokenUnavailable`].
+    pub fn target_config(&self, source: &Path) -> Result<TargetConfig> {
+        self.target
+            .resolve(source)
+            .map_err(|error| labelled(source, error))
     }
+
+    /// Check the target URL, database and CA file without reading the token. The
+    /// returned target has an empty token: use it only for checks that send nothing.
+    pub fn target_endpoint(&self, source: &Path) -> Result<TargetConfig> {
+        self.target
+            .endpoint(source)
+            .map_err(|error| labelled(source, error))
+    }
+}
+
+/// Prefix an error with the config file name, keeping a [`TokenUnavailable`] recognisable.
+fn labelled(source: &Path, error: crate::Error) -> crate::Error {
+    let file = file_label(source);
+    match error.downcast::<TokenUnavailable>() {
+        Ok(unavailable) => Box::new(TokenUnavailable(format!("{file}: {}", unavailable.0))),
+        Err(error) => format!("{file}: {error}").into(),
+    }
+}
+
+/// The token could not be read: an environment variable is unset, or the token file
+/// or the managed credential cannot be read. The rest of the target was valid.
+/// The message names the key and never contains a token.
+#[derive(Debug)]
+pub struct TokenUnavailable(pub String);
+
+impl std::fmt::Display for TokenUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TokenUnavailable {}
+
+fn unavailable(message: String) -> crate::Error {
+    Box::new(TokenUnavailable(message))
+}
+
+fn table_rule() -> String {
+    "a table name matching [A-Za-z_][A-Za-z0-9_]{0,63}".into()
+}
+
+fn duration_error(key: &str) -> String {
+    format!("\"{key}\" must be a duration from 1s to 365d such as \"30s\"")
 }
 
 impl TargetSpec {
@@ -374,19 +375,27 @@ impl TargetSpec {
             self.token_file = self
                 .token_file
                 .as_deref()
-                .map(|path| resolve_path(source, path))
+                .map(|path| resolve_path(source, path, "target.token_file"))
                 .transpose()?;
         }
         self.ca_file = self
             .ca_file
             .as_deref()
-            .map(|path| resolve_path(source, path))
+            .map(|path| resolve_path(source, path, "target.ca_file"))
             .transpose()?;
         Ok(())
     }
 
     pub fn resolve(&self, source: &Path) -> Result<TargetConfig> {
-        let parsed = Url::parse(&substitute(&self.url)?).map_err(|_| "invalid target URL")?;
+        let mut target = self.endpoint(source)?;
+        target.token = self.token(source)?;
+        Ok(target)
+    }
+
+    /// The target without its token. See [`Config::target_endpoint`].
+    fn endpoint(&self, source: &Path) -> Result<TargetConfig> {
+        let url = expand(&self.url).map_err(|error| format!("\"target.url\": {error}"))?;
+        let parsed = Url::parse(&url).map_err(|_| "\"target.url\" is invalid")?;
         let loopback = match parsed.host() {
             Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
             Some(Host::Ipv4(address)) => address.is_loopback(),
@@ -394,7 +403,7 @@ impl TargetSpec {
             None => false,
         };
         if !(parsed.scheme() == "https" || parsed.scheme() == "http" && loopback) {
-            return Err("target must use HTTPS except on loopback".into());
+            return Err("\"target.url\" must use HTTPS except on loopback".into());
         }
         if parsed.host().is_none()
             || !parsed.username().is_empty()
@@ -404,47 +413,76 @@ impl TargetSpec {
             || parsed.path() != "/"
         {
             return Err(
-                "target must be an origin URL without credentials, path, query or fragment".into(),
+                "\"target.url\" must be an origin URL without credentials, path, query or fragment"
+                    .into(),
             );
         }
-        let database = self.database.as_deref().map(substitute).transpose()?;
+        let database = self
+            .database
+            .as_deref()
+            .map(expand)
+            .transpose()
+            .map_err(|error| format!("\"target.database\": {error}"))?;
         if database.as_ref().is_some_and(|db| {
             db.is_empty() || db.len() > 128 || !db.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
         }) {
-            return Err("database must be a nonempty HTTP header value".into());
+            return Err("\"target.database\" must be a nonempty HTTP header value".into());
         }
-        let token = match (&self.token, &self.token_file, self.credential_id) {
-            (Some(value), None, None) => substitute(value)?,
-            (None, Some(path), Some(id)) if path == Path::new(MANAGED_TOKEN) => managed_token(id)?,
-            (None, Some(path), None) => {
-                let path = resolve_path(source, path)?;
-                read_utf8(&path, 8_192).map_err(|_| "could not read target token file")?
+        match (&self.token, &self.token_file, self.credential_id) {
+            (Some(_), None, None) | (None, Some(_), None) => (),
+            (None, Some(path), Some(_)) if path == Path::new(MANAGED_TOKEN) => (),
+            _ => {
+                return Err("set exactly one of \"target.token\" or \"target.token_file\"".into());
             }
-            _ => return Err("set exactly one of target.token or target.token_file".into()),
+        }
+        let ca_file = self
+            .ca_file
+            .as_deref()
+            .map(|path| resolve_path(source, path, "target.ca_file"))
+            .transpose()?;
+        if let Some(path) = &ca_file
+            && !fs::metadata(path).is_ok_and(|meta| meta.is_file())
+        {
+            return Err("\"target.ca_file\" is not readable".into());
+        }
+        Ok(TargetConfig {
+            url: parsed.as_str().trim_end_matches('/').into(),
+            database,
+            token: String::new(),
+            ca_file,
+        })
+    }
+
+    /// Read the token. A token that cannot be read is a [`TokenUnavailable`]; a token
+    /// that is read but malformed is an ordinary error. Errors never contain the token.
+    fn token(&self, source: &Path) -> Result<String> {
+        let token = match (&self.token, &self.token_file, self.credential_id) {
+            (Some(value), None, None) => expand(value).map_err(|error| match error {
+                Expand::Missing(_) => unavailable(format!("\"target.token\": {error}")),
+                Expand::Malformed(_) => format!("\"target.token\": {error}").into(),
+            })?,
+            (None, Some(path), Some(id)) if path == Path::new(MANAGED_TOKEN) => {
+                managed_token(id).map_err(|error| unavailable(error.to_string()))?
+            }
+            (None, Some(path), None) => {
+                let path = resolve_path(source, path, "target.token_file")
+                    .map_err(|error| unavailable(error.to_string()))?;
+                read_utf8(&path, 8_192).map_err(|_| {
+                    unavailable("\"target.token_file\" could not be read".to_owned())
+                })?
+            }
+            _ => {
+                return Err("set exactly one of \"target.token\" or \"target.token_file\"".into());
+            }
         };
         let token = token.trim().to_owned();
         if token.is_empty()
             || token.len() > 4_096
             || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
         {
-            return Err("target token must be a nonempty Bearer token".into());
+            return Err("\"target.token\" must be a nonempty Bearer token".into());
         }
-        let ca_file = self
-            .ca_file
-            .as_deref()
-            .map(|path| resolve_path(source, path))
-            .transpose()?;
-        if let Some(path) = &ca_file
-            && !fs::metadata(path).is_ok_and(|meta| meta.is_file())
-        {
-            return Err("target CA file is not readable".into());
-        }
-        Ok(TargetConfig {
-            url: parsed.as_str().trim_end_matches('/').into(),
-            database,
-            token,
-            ca_file,
-        })
+        Ok(token)
     }
 
     pub fn redacted(&self) -> Self {
@@ -478,17 +516,229 @@ fn managed_token(id: Uuid) -> Result<String> {
     Err("could not load the managed target credential".into())
 }
 
+/// The name used at the start of config errors.
+pub fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "config".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Read and check a config file. See [`parse`].
 pub fn load(path: &Path) -> Result<Config> {
-    let bytes = read_utf8(path, MAX_CONFIG_BYTES)?;
-    serde_json::from_str(&bytes).map_err(|error| {
-        // Serde errors can include the supplied value. Config values can contain a token.
+    let text = read_utf8(path, MAX_CONFIG_BYTES)?;
+    parse(&file_label(path), &text)
+}
+
+/// Parse config JSON and check its shape: known keys and JSON types.
+/// `file` names the source in errors. Errors never contain a config value.
+pub fn parse(file: &str, text: &str) -> Result<Config> {
+    // Serde errors can include the supplied value. Config values can contain a token.
+    let value: Value = serde_json::from_str(text).map_err(|error| {
         format!(
-            "invalid config JSON at line {}, column {}",
+            "{file}: invalid JSON at line {}, column {}",
             error.line(),
             error.column()
         )
-        .into()
-    })
+    })?;
+    check_shape(&value).map_err(|message| format!("{file}: {message}"))?;
+    serde_json::from_value(value).map_err(|_| format!("{file}: invalid config").into())
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    Duration,
+    Flag,
+    Whole,
+    Texts,
+    TextOrTexts,
+    List,
+    Object,
+    Size,
+    Uuid,
+}
+
+impl Kind {
+    fn accepts(self, value: &Value) -> bool {
+        let texts = |value: &Value| {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        };
+        match self {
+            Self::Text | Self::Duration | Self::Size => value.is_string(),
+            Self::Flag => value.is_boolean(),
+            Self::Whole => value.is_u64(),
+            Self::Texts => texts(value),
+            Self::TextOrTexts => value.is_string() || texts(value),
+            Self::List => value.is_array(),
+            Self::Object => value.is_object(),
+            Self::Uuid => value
+                .as_str()
+                .is_some_and(|text| Uuid::parse_str(text).is_ok()),
+        }
+    }
+
+    fn expected(self) -> &'static str {
+        match self {
+            Self::Text => "a string",
+            Self::Duration => "a duration such as \"30s\"",
+            Self::Flag => "true or false",
+            Self::Whole => "a whole number",
+            Self::Texts => "an array of strings",
+            Self::TextOrTexts => "a string or an array of strings",
+            Self::List => "an array",
+            Self::Object => "an object",
+            Self::Size => "a size such as \"64MiB\"",
+            Self::Uuid => "a UUID",
+        }
+    }
+}
+
+const TOP: &[(&str, Kind)] = &[
+    ("version", Kind::Whole),
+    ("target", Kind::Object),
+    ("name", Kind::Text),
+    ("preset", Kind::Text),
+    ("every", Kind::Duration),
+    ("collect", Kind::Object),
+    ("rename", Kind::Object),
+    ("host", Kind::Text),
+    ("labels", Kind::Object),
+    ("cloud_labels", Kind::Flag),
+    ("buffer", Kind::Object),
+];
+const TARGET: &[(&str, Kind)] = &[
+    ("url", Kind::Text),
+    ("token", Kind::Text),
+    ("token_file", Kind::Text),
+    ("table", Kind::Text),
+    ("database", Kind::Text),
+    ("ca_file", Kind::Text),
+    ("credential_id", Kind::Uuid),
+];
+const BUFFER: &[(&str, Kind)] = &[("max_disk", Kind::Size), ("epoch", Kind::Uuid)];
+const CATEGORY: &[(&str, Kind)] = &[
+    ("enabled", Kind::Flag),
+    ("every", Kind::Duration),
+    ("table", Kind::Text),
+    ("only", Kind::Texts),
+];
+
+fn category_options(name: &str) -> &'static [(&'static str, Kind)] {
+    match name {
+        "cpu" => &[("per_core", Kind::Flag)],
+        "disk" | "fs" | "net" => &[("include", Kind::Texts), ("exclude", Kind::Texts)],
+        "cgroup" => &[("children", Kind::Flag)],
+        "process" => &[
+            ("top", Kind::Whole),
+            ("by", Kind::Text),
+            ("match", Kind::TextOrTexts),
+        ],
+        "check" => &[("targets", Kind::List), ("timeout", Kind::Text)],
+        "exec" => &[
+            ("command", Kind::Texts),
+            ("columns", Kind::Object),
+            ("timeout", Kind::Text),
+            ("format", Kind::Text),
+        ],
+        _ => &[],
+    }
+}
+
+/// Check known keys and JSON types before typed deserialization.
+fn check_shape(value: &Value) -> std::result::Result<(), String> {
+    let root = value
+        .as_object()
+        .ok_or("the config must be a JSON object")?;
+    check_object(root, "", &[TOP])?;
+    if root
+        .get("version")
+        .is_some_and(|version| version.as_u64() != Some(1))
+    {
+        return Err("\"version\" must be 1".into());
+    }
+    let target = root
+        .get("target")
+        .and_then(Value::as_object)
+        .ok_or("\"target\" is required")?;
+    check_object(target, "target", &[TARGET])?;
+    if !target.contains_key("url") {
+        return Err("\"target.url\" is required".into());
+    }
+    if target.contains_key("token") == target.contains_key("token_file") {
+        return Err("set exactly one of \"target.token\" or \"target.token_file\"".into());
+    }
+    if root
+        .get("preset")
+        .and_then(Value::as_str)
+        .is_some_and(|preset| !["minimal", "standard", "full"].contains(&preset))
+    {
+        return Err("\"preset\" must be \"minimal\", \"standard\" or \"full\"".into());
+    }
+    if let Some(collect) = root.get("collect").and_then(Value::as_object) {
+        for (name, value) in collect {
+            if !CATEGORIES.contains(&name.as_str()) {
+                return Err(format!("unknown category \"{name}\" in \"collect\""));
+            }
+            match value {
+                Value::Bool(_) => (),
+                Value::Object(options) => check_object(
+                    options,
+                    &format!("collect.{name}"),
+                    &[CATEGORY, category_options(name)],
+                )?,
+                _ => {
+                    return Err(format!(
+                        "\"collect.{name}\" must be true, false or an object"
+                    ));
+                }
+            }
+        }
+    }
+    for (key, item) in [("rename", Kind::Text), ("labels", Kind::Text)] {
+        if let Some(map) = root.get(key).and_then(Value::as_object) {
+            for (name, value) in map {
+                if !item.accepts(value) {
+                    return Err(format!("\"{key}.{name}\" must be {}", item.expected()));
+                }
+            }
+        }
+    }
+    if let Some(buffer) = root.get("buffer").and_then(Value::as_object) {
+        check_object(buffer, "buffer", &[BUFFER])?;
+    }
+    Ok(())
+}
+
+fn check_object(
+    object: &Map<String, Value>,
+    path: &str,
+    allowed: &[&[(&str, Kind)]],
+) -> std::result::Result<(), String> {
+    for (key, value) in object {
+        let Some(kind) = allowed
+            .iter()
+            .flat_map(|keys| keys.iter())
+            .find_map(|(name, kind)| (name == key).then_some(*kind))
+        else {
+            return Err(if path.is_empty() {
+                format!("unknown key \"{key}\" (top level)")
+            } else {
+                format!("unknown key \"{key}\" in \"{path}\"")
+            });
+        };
+        if !kind.accepts(value) {
+            let full = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            return Err(format!("\"{full}\" must be {}", kind.expected()));
+        }
+    }
+    Ok(())
 }
 
 pub fn read_utf8(path: &Path, limit: u64) -> Result<String> {
@@ -585,10 +835,8 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-pub fn duration(value: &str, zero: bool) -> Result<Duration> {
-    if zero && value == "0" {
-        return Ok(Duration::ZERO);
-    }
+/// Parse `<number><unit>` with unit `s`, `m`, `h` or `d`, from 1 second to 365 days.
+pub fn duration(value: &str) -> Result<Duration> {
     let unit_start = value
         .find(|c: char| !c.is_ascii_digit())
         .ok_or("duration needs a unit (s, m, h, d)")?;
@@ -610,6 +858,17 @@ pub fn duration(value: &str, zero: bool) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Format a duration in the largest whole unit, the inverse of [`duration`].
+pub fn format_duration(value: Duration) -> String {
+    let seconds = value.as_secs();
+    for (factor, unit) in [(86_400, "d"), (3_600, "h"), (60, "m")] {
+        if seconds >= factor && seconds.is_multiple_of(factor) {
+            return format!("{}{unit}", seconds / factor);
+        }
+    }
+    format!("{seconds}s")
+}
+
 fn size(value: &str) -> Result<u64> {
     let unit_start = value
         .find(|c: char| !c.is_ascii_digit())
@@ -627,68 +886,73 @@ fn size(value: &str) -> Result<u64> {
         .checked_mul(factor)
         .ok_or("size overflow")?;
     if bytes == 0 {
-        return Err("buffer.max_disk must be positive".into());
+        return Err("size must be positive".into());
     }
     Ok(bytes)
 }
 
-fn take<T: serde::de::DeserializeOwned>(
-    options: &mut Map<String, Value>,
-    key: &str,
-) -> Result<Option<T>> {
-    options
-        .remove(key)
-        .map(|value| {
-            serde_json::from_value(value)
-                .map_err(|_| format!("invalid collector {key} value").into())
-        })
-        .transpose()
-}
-
-fn stats(setting: Option<&AggregateSetting>) -> Result<Vec<Stat>> {
-    match setting {
-        None | Some(AggregateSetting::Disabled(false)) => Ok(Vec::new()),
-        Some(AggregateSetting::Disabled(true)) => Err("aggregate requires a list of stats".into()),
-        Some(AggregateSetting::Stats(aggregate)) => {
-            let mut stats = aggregate.stats.clone();
-            stats.sort_unstable();
-            let count = stats.len();
-            stats.dedup();
-            if count == 0 || count != stats.len() {
-                return Err("aggregate.stats must be nonempty and contain unique stats".into());
-            }
-            Ok(stats)
-        }
-    }
-}
-
-fn resolve_path(source: &Path, value: &Path) -> Result<PathBuf> {
-    let text = value.to_str().ok_or("target file path is not UTF-8")?;
-    let path = PathBuf::from(substitute(text)?);
+/// Resolve a target file path next to the config file. Errors name `key` and never
+/// contain the path, which may hold a secret.
+fn resolve_path(source: &Path, value: &Path, key: &str) -> Result<PathBuf> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("\"{key}\" is not UTF-8"))?;
+    let path = PathBuf::from(expand(text).map_err(|error| format!("\"{key}\": {error}"))?);
     let path = if path.is_absolute() {
         path
     } else {
         source.parent().unwrap_or_else(|| Path::new(".")).join(path)
     };
-    Ok(path.canonicalize()?)
+    path.canonicalize().map_err(|error| {
+        // The io error's text names the kind of failure, never the path.
+        let reason = match error.kind() {
+            io::ErrorKind::NotFound => "no such file".to_owned(),
+            io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+            _ => error.kind().to_string(),
+        };
+        format!("\"{key}\" could not be read ({reason})").into()
+    })
 }
 
-fn substitute(text: &str) -> Result<String> {
+/// Why `${NAME}` references could not be expanded. Never contains a value.
+enum Expand {
+    Malformed(&'static str),
+    Missing(String),
+}
+
+impl std::fmt::Display for Expand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(message) => formatter.write_str(message),
+            Self::Missing(key) => write!(formatter, "missing environment variable {key}"),
+        }
+    }
+}
+
+fn expand(text: &str) -> std::result::Result<String, Expand> {
     let mut expanded = String::new();
     let mut remaining = text;
     while let Some((before, after)) = remaining.split_once("${") {
         let (key, tail) = after
             .split_once('}')
-            .ok_or("unfinished environment reference")?;
+            .ok_or(Expand::Malformed("unfinished environment reference"))?;
         if !valid_name(key) {
-            return Err("invalid environment variable name".into());
+            return Err(Expand::Malformed("invalid environment variable name"));
         }
         expanded.push_str(before);
-        expanded.push_str(
-            &std::env::var(key).map_err(|_| format!("missing environment variable {key}"))?,
-        );
+        expanded.push_str(&std::env::var(key).map_err(|_| Expand::Missing(key.to_owned()))?);
         remaining = tail;
     }
     expanded.push_str(remaining);
     Ok(expanded)
+}
+
+/// The label columns the tables need on any host: configured labels and, unless
+/// `cloud_labels` is false, the cloud labels a host may detect.
+pub fn label_columns(config: &Config) -> BTreeSet<String> {
+    let mut labels: BTreeSet<String> = config.labels.keys().cloned().collect();
+    if config.cloud_labels() {
+        labels.extend(CLOUD_LABELS.iter().map(|name| (*name).to_owned()));
+    }
+    labels
 }
